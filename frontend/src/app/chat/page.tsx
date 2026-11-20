@@ -61,6 +61,7 @@ export default function ChatPage() {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
   const conversationSelectionRef = useRef(new ConversationSelection());
   const submitGateRef = useRef(new ChatSubmitGate());
   const auth = useCallback(() => ({ Authorization: `Bearer ${token}` }), [token]);
@@ -148,11 +149,11 @@ export default function ChatPage() {
   }, [token, auth]);
 
   useEffect(() => {
-    if (!sidebarOpen) return;
-    const close = (event: KeyboardEvent) => { if (event.key === "Escape") setSidebarOpen(false); };
+    if (!sidebarOpen && !sourcesOpen) return;
+    const close = (event: KeyboardEvent) => { if (event.key === "Escape") { setSidebarOpen(false); setSourcesOpen(false); } };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
-  }, [sidebarOpen]);
+  }, [sidebarOpen, sourcesOpen]);
 
   useEffect(() => {
     if (conversationSelectionRef.current.select(active?.id || null)) return;
@@ -313,6 +314,7 @@ export default function ChatPage() {
     <Navbar />
     <main className="chat-layout">
       {sidebarOpen && <button className="chat-scrim" type="button" aria-label="关闭会话列表" onClick={() => setSidebarOpen(false)} />}
+      {sourcesOpen && <button className="chat-scrim" type="button" aria-label="关闭来源面板" onClick={() => setSourcesOpen(false)} />}
       <aside className="chat-side" data-open={sidebarOpen ? "true" : "false"}>
         <button className="chat-menu-toggle icon-button" type="button" onClick={() => setSidebarOpen(false)}>收起会话列表 ×</button>
         <button className="pill fill" onClick={createDraft}>＋ 新建会话</button>
@@ -328,7 +330,7 @@ export default function ChatPage() {
       </aside>
       <section className="chat-main">
         <header className="chat-head"><button className="chat-menu-toggle icon-button" type="button" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(value => !value)}>☰ 会话</button><div><b>{current.title}</b><div className="muted" style={{ fontSize: 11, marginTop: 4 }}>私人会话 · {chatModeLabels[mode]}</div></div>
-          <div className="chat-controls"><label className="mode-select">模型<select aria-label="选择聊天模型" value={selectedChatModelId} disabled={running || waiting} onChange={event => setSelectedChatModelId(event.target.value)}><option value="">选择模型</option>{chatModels.map(model => <option key={model.id} value={model.id}>{model.connection_name || "连接"} / {model.name}</option>)}</select></label><ModeSelector mode={mode} open={modeOpen} disabled={running} onToggle={() => setModeOpen(value => !value)} onChange={next => { setMode(next); setModeOpen(false); if (next === "acm_solution") setLanguageOpen(true); }} /></div>
+          <div className="chat-controls"><button className="sources-toggle icon-button" type="button" aria-expanded={sourcesOpen} onClick={() => setSourcesOpen(value => !value)}>来源</button><label className="mode-select">模型<select aria-label="选择聊天模型" value={selectedChatModelId} disabled={running || waiting} onChange={event => setSelectedChatModelId(event.target.value)}><option value="">选择模型</option>{chatModels.map(model => <option key={model.id} value={model.id}>{model.connection_name || "连接"} / {model.name}</option>)}</select></label><ModeSelector mode={mode} open={modeOpen} disabled={running} onToggle={() => setModeOpen(value => !value)} onChange={next => { setMode(next); setModeOpen(false); if (next === "acm_solution") setLanguageOpen(true); }} /></div>
         </header>
         <div className="messages">
           {hasMore && <div className="older-messages"><button className="icon-button" disabled={loadingOlder} onClick={loadOlder}>{loadingOlder ? "加载中…" : "加载更早消息"}</button></div>}
@@ -342,7 +344,7 @@ export default function ChatPage() {
         {active && activeRun?.disconnected && <div className="context-warning" role="status">连接已断开，后台运行继续。<button type="button" onClick={() => reconnect(active.id)}>重新连接</button></div>}
         <form className="composer" onSubmit={send}><div className="composer-input"><textarea value={query} onChange={event => { setQuery(event.target.value); const at = event.target.value.lastIndexOf("@"); setMentionQuery(at >= 0 ? event.target.value.slice(at + 1) : null); }} placeholder="向 CodeAtlas 提问，输入 @ 召回题库内容" disabled={running} />{mentionQuery !== null && <ProblemMentionPicker token={token} query={mentionQuery} onSelect={problem => { setSelectedProblem(problem); setMentionQuery(null); }} />}</div><div className="composer-foot"><TemporaryFilePicker conversationId={active?.id || ""} ensureConversation={ensureTemporaryConversation} token={token} items={sessionFiles} onItems={setSessionFiles} disabled={running} /><button type="button" disabled={running} onClick={() => setModeOpen(true)}>⌘ {chatModeLabels[mode]}</button>{waiting ? <><button type="button" onClick={stop}>结束运行</button><button type="button" className="send" onClick={resume}>恢复运行</button></> : running ? <button type="button" className="send" onClick={stop}>停止</button> : <button className="send" disabled={!selectedChatModelId}>发送 ↑</button>}</div></form>
       </section>
-      <CitationPanel citations={citations} sessionFiles={sessionFiles} loading={citationLoading} retrievalStatus={retrievalStatus} />
+      <CitationPanel citations={citations} sessionFiles={sessionFiles} loading={citationLoading} retrievalStatus={retrievalStatus} open={sourcesOpen} onClose={() => setSourcesOpen(false)} />
     </main>
     {languageOpen && <LanguageDialog onClose={() => setLanguageOpen(false)} onSelect={language => { setSolutionLanguage(language); setLanguageOpen(false); }} />}
   </>;

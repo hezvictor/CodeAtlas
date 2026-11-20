@@ -23,8 +23,23 @@ def validate_citations(text: str, allowed_ids: set[str]) -> tuple[str, list[str]
     return _CITATION.sub(replace, text), valid
 
 
-async def persist_citations(session: AsyncSession, message_id: UUID, text: str, retrieved: list[RankedChunk]) -> tuple[str, list[Citation]]:
-    cleaned, valid_ids = validate_citations(text, {str(item.chunk_id) for item in retrieved})
+def strip_bare_evidence_ids(text: str, allowed_ids: set[str], extra_ids: set[str] | None = None) -> str:
+    """Drop evidence UUIDs the model pasted as prose, keeping [cite:...] markers.
+
+    Only evidence ids are removed; any other UUID in the answer may come from the
+    user's own material and is left untouched.
+    """
+    for identifier in allowed_ids | (extra_ids or set()):
+        text = re.sub(rf"(?<!\[cite:){re.escape(identifier)}", "", text)
+    return re.sub(r"[ \t]{2,}", " ", text)
+
+
+async def persist_citations(session: AsyncSession, message_id: UUID, text: str, retrieved: list[RankedChunk],
+                            extra_ids: set[str] | None = None) -> tuple[str, list[Citation]]:
+    allowed = {str(item.chunk_id) for item in retrieved}
+    cleaned, valid_ids = validate_citations(text, allowed)
+    # Answers may repeat ids the model saw in earlier turns, so strip those too.
+    cleaned = strip_bare_evidence_ids(cleaned, allowed, extra_ids=extra_ids)
     by_id = {str(item.chunk_id): item for item in retrieved}
     records = []
     for rank, identifier in enumerate(dict.fromkeys(valid_ids), 1):

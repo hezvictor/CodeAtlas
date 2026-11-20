@@ -5,6 +5,21 @@ from threading import BoundedSemaphore
 
 _VALIDATION_SLOTS = BoundedSemaphore(4)
 _VALIDATION_TIMEOUT_SECONDS = 2.0
+MAX_QUOTE_CHARS = 500
+MIN_QUOTE_BUDGET = 64
+
+
+def quote_budget(source_length: int) -> int:
+    """Verbatim allowance for one temporary file across a conversation.
+
+    A plain 10% share drops below a single 8-character block for short notes, so any
+    answer restating a few words failed. Keep a minimum allowance, but never let it
+    exceed half of a short source, so the file itself cannot be reproduced.
+    """
+    if source_length <= 0:
+        return 0
+    allowance = min(max(int(source_length * 0.1), MIN_QUOTE_BUDGET), MAX_QUOTE_CHARS)
+    return max(8, min(allowance, source_length // 2))
 
 
 def _normalized(value):
@@ -32,7 +47,7 @@ def _obvious_over_limit_copy(source, answer):
     # SequenceMatcher's repeated-text worst case. The second pass catches many
     # smaller, ordered excerpts while requiring disjoint source windows, so it
     # cannot count one source span repeatedly.
-    limit = min(500, int(len(source) * 0.1))
+    limit = quote_budget(len(source))
     width = max(8, limit + 1)
     if not _has_common_block(source, answer):
         return False
@@ -72,9 +87,9 @@ def validate_answer(answer: str, files: list[dict], previous_answers: list[str])
         copied = _copied_characters(source, current)
         total += copied
         historical = sum(_copied_characters(source, _normalized(text)) for text in previous_answers)
-        if copied + historical > len(source) * 0.1:
+        if copied + historical > quote_budget(len(source)):
             raise ValueError("TEMPORARY_QUOTE_LIMIT")
-    if total > 500:
+    if total > MAX_QUOTE_CHARS:
         raise ValueError("TEMPORARY_QUOTE_LIMIT")
 
 

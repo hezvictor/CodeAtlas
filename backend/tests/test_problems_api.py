@@ -53,6 +53,21 @@ def test_problem_visibility_filter_allows_only_current_user_rows():
     assert " OR " not in str(expression).upper()
 
 
+def test_tag_filter_compiles_to_jsonb_containment_not_like():
+    from sqlalchemy import select
+    from sqlalchemy.dialects import postgresql
+
+    from app.models import Problem
+    from app.services.problems import tag_filter
+
+    statement = select(Problem.id).where(tag_filter("堆"))
+    sql = str(statement.compile(dialect=postgresql.dialect()))
+
+    assert "@>" in sql
+    assert "jsonb" in sql.lower()
+    assert " like " not in sql.lower()
+
+
 def test_problem_schemas_normalize_fields_and_reject_blank_content():
     from pydantic import ValidationError
 

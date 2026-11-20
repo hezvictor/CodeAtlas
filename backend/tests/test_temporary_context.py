@@ -75,10 +75,37 @@ def test_answer_cannot_persist_full_file_or_file_metadata():
 def test_quote_budget_counts_previously_saved_answers():
     from app.temporary.privacy import validate_answer
 
-    text = "abcdefghijklmnopqrstuvwxyz" * 10
+    text = "abcdefghijklmnopqrstuvwxyz" * 12
     files = [{"text": text, "filename": "private.txt"}]
     with pytest.raises(ValueError, match="TEMPORARY_QUOTE_LIMIT"):
-        validate_answer(text[30:50], files, [text[:20]])
+        validate_answer(text[30:110], files, [text[:40]])
+
+
+def test_short_temporary_file_can_be_discussed_without_persisting_it():
+    from app.temporary.privacy import validate_answer
+
+    text = "temporary note: the session passphrase is ZETA-4417 and it expires at midnight."
+    files = [{"text": text, "filename": "notes.md"}]
+
+    validate_answer("The passphrase is ZETA-4417.", files, [])
+    validate_answer("Passphrase: ZETA-4417.", files, ["Everything else stays in the file."])
+
+
+def test_short_temporary_file_still_rejects_copying_most_of_it():
+    from app.temporary.privacy import validate_answer
+
+    text = "temporary note: the session passphrase is ZETA-4417 and it expires at midnight."
+    with pytest.raises(ValueError, match="TEMPORARY_QUOTE_LIMIT"):
+        validate_answer(text[:60], [{"text": text, "filename": "notes.md"}], [])
+
+
+def test_quote_budget_grows_with_document_size_and_caps_at_five_hundred():
+    from app.temporary.privacy import MAX_QUOTE_CHARS, quote_budget
+
+    assert quote_budget(58) == 29
+    assert quote_budget(275) == 64
+    assert quote_budget(1716) == 171
+    assert quote_budget(2_000_000) == MAX_QUOTE_CHARS
 
 
 def test_large_contiguous_copy_is_rejected_without_expensive_matching():

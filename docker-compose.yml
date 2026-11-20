@@ -1,6 +1,7 @@
-﻿services:
+services:
   backend:
     build: ./backend
+    image: agentcode-backend:latest
     container_name: codeatlas-backend
     env_file:
       - path: .env
@@ -61,7 +62,8 @@
     volumes:
       - .:/workspace:ro
   worker:
-    build: ./backend
+    # Same image as the backend: a schema change must never run old worker code.
+    image: agentcode-backend:latest
     container_name: codeatlas-worker
     env_file:
       - path: .env

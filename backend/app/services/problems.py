@@ -2,7 +2,8 @@ import uuid
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select
+from sqlalchemy import cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Problem
@@ -11,6 +12,11 @@ from ..schemas import ProblemCreate, ProblemFacets, ProblemPage, ProblemUpdate
 
 def visible_problem_filter(user_id: UUID):
     return Problem.owner_user_id == user_id
+
+
+def tag_filter(tag: str):
+    """tags is a JSON column; cast it so containment uses @> instead of LIKE."""
+    return cast(Problem.tags, JSONB).contains([tag])
 
 
 async def get_owned_problem(session: AsyncSession, problem_id: UUID, user_id: UUID) -> Problem:
@@ -46,7 +52,7 @@ async def search_problems(
     if difficulty:
         filters.append(Problem.difficulty == difficulty)
     if tag:
-        filters.append(Problem.tags.contains([tag]))
+        filters.append(tag_filter(tag))
 
     total = int(await session.scalar(select(func.count()).select_from(Problem).where(*filters)) or 0)
     rows = (

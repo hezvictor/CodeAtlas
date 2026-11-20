@@ -56,6 +56,26 @@ def test_citation_validator_removes_unknown_markers_and_returns_valid_ids():
     assert valid == ["abc"]
 
 
+def test_bare_evidence_ids_are_stripped_but_citation_markers_kept():
+    from app.citations import strip_bare_evidence_ids
+
+    known = "11111111-1111-4111-8111-111111111111"
+    other = "33333333-3333-4333-8333-333333333333"
+    cleaned = strip_bare_evidence_ids(f"证据 {known} 与 {other} 都看过 [cite:{known}]", {known})
+
+    assert cleaned.replace(f"[cite:{known}]", "").find(known) == -1
+    assert f"[cite:{known}]" in cleaned
+    assert other in cleaned
+
+
+def test_bare_evidence_ids_seen_in_earlier_turns_are_also_stripped():
+    from app.citations import strip_bare_evidence_ids
+
+    earlier = "44444444-4444-4444-8444-444444444444"
+    cleaned = strip_bare_evidence_ids(f"上次的 {earlier} 已经够了", set(), extra_ids={earlier})
+    assert earlier not in cleaned
+
+
 @pytest.mark.asyncio
 async def test_retrieval_provider_failure_is_not_silently_converted_to_keyword_only():
     from app.services.retrieval_service import retrieve_chunks

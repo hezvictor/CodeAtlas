@@ -49,7 +49,7 @@ docker compose ps
 | OpenAPI 文档 | http://localhost:8000/docs |
 | MinIO 控制台 | http://localhost:9001 |
 
-后端容器启动时先执行 `alembic upgrade head`，迁移失败则 API 不启动。生产环境必须替换 `JWT_SECRET_KEY`、`MODEL_CREDENTIAL_ENCRYPTION_KEY`、`POSTGRES_PASSWORD`、`MINIO_ROOT_PASSWORD`；已有部署必须保留原密钥，否则登录状态与已保存的模型凭证失效。
+后端容器启动时先执行 `alembic upgrade head`，迁移失败则 API 不启动。Worker 与 backend 使用同一个镜像（`agentcode-backend`），因此代码与数据库结构始终一致；不要单独为 worker 构建镜像。生产环境必须替换 `JWT_SECRET_KEY`、`MODEL_CREDENTIAL_ENCRYPTION_KEY`、`POSTGRES_PASSWORD`、`MINIO_ROOT_PASSWORD`；已有部署必须保留原密钥，否则登录状态与已保存的模型凭证失效。
 
 不要对已有数据执行 `docker compose down -v`（会删除 PostgreSQL、Redis、MinIO 数据卷）。
 
