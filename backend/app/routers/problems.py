@@ -5,11 +5,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_session
 from ..dependencies import current_user_id
-from ..schemas import ProblemCreate, ProblemPage, ProblemResponse, ProblemUpdate
+from ..schemas import ProblemCreate, ProblemFacets, ProblemPage, ProblemResponse, ProblemUpdate
 from ..services.problems import (
     create_problem,
     delete_problem,
     get_owned_problem,
+    problem_facets,
     search_problems,
     update_problem,
 )
@@ -28,6 +29,11 @@ async def list_problems(
     session: AsyncSession = Depends(get_session),
 ):
     return await search_problems(session, user_id, query, difficulty, tag, page, page_size)
+
+
+@router.get("/facets", response_model=ProblemFacets)
+async def list_problem_facets(user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
+    return await problem_facets(session, user_id)
 
 
 @router.get("/{problem_id}", response_model=ProblemResponse)

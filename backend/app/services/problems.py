@@ -6,7 +6,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Problem
-from ..schemas import ProblemCreate, ProblemPage, ProblemUpdate
+from ..schemas import ProblemCreate, ProblemFacets, ProblemPage, ProblemUpdate
 
 
 def visible_problem_filter(user_id: UUID):
@@ -59,6 +59,21 @@ async def search_problems(
         )
     ).all()
     return ProblemPage(items=list(rows), page=page, page_size=page_size, total=total)
+
+
+async def problem_facets(session: AsyncSession, user_id: UUID) -> ProblemFacets:
+    """Distinct difficulty and tag values that exist in this user's own library."""
+    difficulties = (
+        await session.scalars(
+            select(Problem.difficulty)
+            .where(visible_problem_filter(user_id))
+            .distinct()
+            .order_by(Problem.difficulty)
+        )
+    ).all()
+    tag_rows = (await session.scalars(select(Problem.tags).where(visible_problem_filter(user_id)))).all()
+    tags = sorted({tag for row in tag_rows for tag in (row or []) if tag})
+    return ProblemFacets(difficulties=list(difficulties), tags=tags)
 
 
 async def clone_system_problems(session: AsyncSession, user_id: UUID) -> list[Problem]:

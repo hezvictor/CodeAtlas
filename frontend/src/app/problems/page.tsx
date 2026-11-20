@@ -7,6 +7,7 @@ import ProblemEditor, { ProblemDetail } from "../../components/ProblemEditor";
 import ProblemFilters from "../../components/ProblemFilters";
 import { API, apiFetch, getToken } from "../../lib/auth";
 import { reportError } from "../../lib/errors";
+import { difficultyOptions, tagSuggestions, type ProblemFacets } from "../../lib/problem-facets";
 
 type ProblemPage = { items: ProblemSummary[]; page: number; page_size: number; total: number };
 
@@ -19,9 +20,16 @@ export default function ProblemsPage() {
   const [result, setResult] = useState<ProblemPage | null>(null);
   const [loading, setLoading] = useState(false);
   const [editorProblem, setEditorProblem] = useState<ProblemDetail | ProblemSummary | null | undefined>(undefined);
+  const [facets, setFacets] = useState<ProblemFacets | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => { setToken(getToken()); }, []);
+  useEffect(() => {
+    const access = token || getToken();
+    if (!access) return;
+    apiFetch(`${API}/problems/facets`, { headers: { Authorization: `Bearer ${access}` } })
+      .then(response => response.json()).then(setFacets).catch(() => undefined);
+  }, [token]);
   const loadProblems = useCallback(async () => {
     const access = token || getToken();
     if (!access) return;
@@ -60,7 +68,7 @@ export default function ProblemsPage() {
     <main className="workspace problems-page">
       <div className="eyebrow">PERSONAL PROBLEM INDEX / 04</div>
       <div className="problems-hero"><div><h1 className="page-title">我的题库</h1><p className="sub">注册默认题目和你创建的题目，都可以在这里持续整理。</p></div><div className="problem-hero-actions"><div className="problem-count">{result ? `${result.total} 道题目` : "加载题目…"}</div><button className="pill fill" type="button" onClick={() => setEditorProblem(null)}>＋ 新建题目</button></div></div>
-      <ProblemFilters query={query} difficulty={difficulty} tag={tag} onQueryChange={(value) => changeFilter(setQuery, value)} onDifficultyChange={(value) => changeFilter(setDifficulty, value)} onTagChange={(value) => changeFilter(setTag, value)} />
+      <ProblemFilters query={query} difficulty={difficulty} tag={tag} difficulties={difficultyOptions(facets)} tags={tagSuggestions(facets)} onQueryChange={(value) => changeFilter(setQuery, value)} onDifficultyChange={(value) => changeFilter(setDifficulty, value)} onTagChange={(value) => changeFilter(setTag, value)} />
       {error && <div className="panel problem-empty"><strong>{error}</strong><p className="muted">请刷新页面后重试。</p></div>}
       {!error && loading && !result && <div className="panel problem-empty">正在加载题库…</div>}
       {!error && result && <div className="problem-refresh-status" role="status" aria-live="polite">{loading ? "正在更新题库，当前显示上次结果…" : ""}</div>}

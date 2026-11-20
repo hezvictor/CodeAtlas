@@ -8,7 +8,37 @@ def test_problem_router_registers_list_and_detail_paths():
 
     paths = app.openapi()["paths"]
     assert "/api/v1/problems" in paths
+    assert "/api/v1/problems/facets" in paths
     assert "/api/v1/problems/{problem_id}" in paths
+
+
+@pytest.mark.asyncio
+async def test_problem_facets_are_user_scoped_and_deduplicated():
+    from app.services.problems import problem_facets
+
+    user_id = uuid.uuid4()
+    statements = []
+
+    class Rows:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class Session:
+        async def scalars(self, statement):
+            statements.append(str(statement))
+            if "problems.tags" in str(statement):
+                return Rows([["数学", "贪心"], ["数学"], None])
+            return Rows(["入门", "简单"])
+
+    facets = await problem_facets(Session(), user_id)
+
+    assert facets.difficulties == ["入门", "简单"]
+    assert facets.tags == ["数学", "贪心"]
+    assert len(statements) == 2
+    assert all("owner_user_id" in statement for statement in statements)
 
 
 def test_problem_visibility_filter_allows_only_current_user_rows():

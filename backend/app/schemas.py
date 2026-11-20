@@ -256,6 +256,12 @@ class ProblemPage(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+class ProblemFacets(BaseModel):
+    difficulties: list[str]
+    tags: list[str]
+
 class RetryRequest(BaseModel):
     content: str | None = Field(default=None, min_length=1, max_length=20000)
 
