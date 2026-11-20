@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     chat_history_max_messages: int = 30
     chat_history_max_chars: int = 60_000
     rag_context_max_chars: int = 40_000
+    rate_limit_enabled: bool = True
+    auth_rate_limit_per_minute: int = 10
     avatar_max_size_bytes: int = 2 * 1024 * 1024
     allowed_document_extensions: set[str] = set(DOCUMENT_MIME_TYPES)
     frontend_url: str = "http://localhost:3000"
@@ -83,6 +85,13 @@ class Settings(BaseSettings):
     def validate_jwt_secret(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("JWT_SECRET_KEY must not be empty")
+        return value
+
+    @field_validator("auth_rate_limit_per_minute")
+    @classmethod
+    def validate_auth_rate_limit(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("AUTH_RATE_LIMIT_PER_MINUTE must not be negative")
         return value
 
     @field_validator("agent_max_tool_rounds", "agent_max_tool_calls", "agent_max_model_calls", "agent_tool_timeout_seconds", "agent_active_timeout_seconds", "agent_checkpoint_retention_seconds", "agent_context_wait_seconds", "embedding_dimensions", "embedding_batch_size", "embedding_max_input_chars", "max_upload_size_bytes", "max_extracted_text_chars", "document_job_max_attempts", "document_job_timeout_seconds", "embedding_max_retries", "chat_history_max_messages", "chat_history_max_chars", "rag_context_max_chars", "avatar_max_size_bytes", "refresh_token_retention_days")

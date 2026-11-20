@@ -1,4 +1,5 @@
 import uuid
+from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -8,6 +9,93 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 def credentials_for(token: str) -> HTTPAuthorizationCredentials:
     return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+
+
+def request_with(redis, host="203.0.113.9"):
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(runtime=SimpleNamespace(queue=redis))),
+        client=SimpleNamespace(host=host),
+    )
+
+
+class FakeRedis:
+    def __init__(self):
+        self.counts = {}
+        self.expirations = {}
+
+    async def incr(self, key):
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    async def expire(self, key, seconds):
+        self.expirations[key] = seconds
+
+
+@pytest.mark.asyncio
+async def test_auth_rate_limit_rejects_requests_over_the_window_limit(monkeypatch):
+    from app import rate_limit
+    from app.config import get_settings
+
+    settings = get_settings().model_copy(update={"rate_limit_enabled": True, "auth_rate_limit_per_minute": 2})
+    monkeypatch.setattr(rate_limit, "get_settings", lambda: settings)
+    redis = FakeRedis()
+    request = request_with(redis)
+
+    await rate_limit.enforce_rate_limit(request, "login")
+    await rate_limit.enforce_rate_limit(request, "login")
+    with pytest.raises(HTTPException) as error:
+        await rate_limit.enforce_rate_limit(request, "login")
+
+    assert error.value.status_code == 429
+    assert error.value.detail["code"] == "RATE_LIMITED"
+    assert list(redis.expirations.values()) == [60]
+    assert list(redis.counts) == ["codeatlas:ratelimit:login:203.0.113.9"]
+
+
+@pytest.mark.asyncio
+async def test_auth_rate_limit_can_be_disabled(monkeypatch):
+    from app import rate_limit
+    from app.config import get_settings
+
+    monkeypatch.setattr(rate_limit, "get_settings",
+                        lambda: get_settings().model_copy(update={"rate_limit_enabled": False}))
+
+    class UnusableRedis:
+        async def incr(self, key):
+            raise AssertionError("disabled limiter must not touch redis")
+
+    await rate_limit.enforce_rate_limit(request_with(UnusableRedis()), "login")
+
+
+@pytest.mark.asyncio
+async def test_auth_rate_limit_fails_open_when_redis_is_unavailable(monkeypatch):
+    from app import rate_limit
+    from app.config import get_settings
+
+    monkeypatch.setattr(rate_limit, "get_settings",
+                        lambda: get_settings().model_copy(update={"rate_limit_enabled": True, "auth_rate_limit_per_minute": 1}))
+
+    class BrokenRedis:
+        async def incr(self, key):
+            raise ConnectionError("redis down")
+
+    await rate_limit.enforce_rate_limit(request_with(BrokenRedis()), "login")
+
+
+@pytest.mark.asyncio
+async def test_responses_carry_security_headers():
+    import httpx
+
+    from app.main import app
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health")
+
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert "geolocation=()" in response.headers["Permissions-Policy"]
+    assert "Strict-Transport-Security" not in response.headers
 
 
 @pytest.mark.asyncio
