@@ -3,5 +3,3 @@
 *.jpg binary -working-tree-encoding
 *.jpeg binary -working-tree-encoding
 *.webp binary -working-tree-encoding
-docs/codeatlas-architecture*.html text eol=lf
-docs/codeatlas-architecture*.json text eol=lf

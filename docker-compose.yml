@@ -60,7 +60,6 @@
       minio: {condition: service_healthy}
     volumes:
       - .:/workspace:ro
-      - ./docs:/docs:ro
   worker:
     build: ./backend
     container_name: codeatlas-worker
