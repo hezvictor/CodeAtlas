@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-unit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.8.13"
+          enable-cache: true
+      - run: uv sync --frozen --group dev
+      - run: uv run ruff check app tests --no-cache
+      - run: uv run python -m pytest -q -p no:cacheprovider
+
+  backend-integration:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql+asyncpg://agent_test:isolated-test-only@127.0.0.1:55439/codeatlas_agent_test
+      REDIS_URL: redis://127.0.0.1:56379/0
+      EPHEMERAL_REDIS_URL: redis://127.0.0.1:56380/0
+      JWT_SECRET_KEY: ci-test-jwt-secret-key-0123456789abcdef
+      MODEL_CREDENTIAL_ENCRYPTION_KEY: ci-test-model-credential-key-0123456789
+      RUN_AGENT_INTEGRATION: "1"
+      RUN_LIFECYCLE_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.8.13"
+          enable-cache: true
+      - name: Start isolated test services
+        working-directory: .
+        run: docker compose -p codeatlas-ci -f infra/compose.agent-test.yml up -d
+      - name: Wait for postgres and both redis instances
+        working-directory: .
+        run: |
+          compose="docker compose -p codeatlas-ci -f infra/compose.agent-test.yml"
+          for attempt in $(seq 1 40); do
+            if $compose exec -T redis redis-cli ping | grep -q PONG \
+              && $compose exec -T ephemeral redis-cli ping | grep -q PONG \
+              && $compose exec -T postgres pg_isready -U agent_test -d codeatlas_agent_test; then
+              echo "test services ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "test services did not become ready" >&2
+          $compose logs
+          exit 1
+      - run: uv sync --frozen --group dev
+      - run: uv run python -m alembic upgrade head
+      - name: Integration tests (0 skipped expected)
+        run: uv run python -m pytest -q -p no:cacheprovider
+      - name: Stop test services
+        if: always()
+        working-directory: .
+        run: docker compose -p codeatlas-ci -f infra/compose.agent-test.yml down -v
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
