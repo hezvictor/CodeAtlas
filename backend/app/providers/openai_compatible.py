@@ -7,6 +7,18 @@ import httpx
 from .chat import ModelCandidate, ModelTurn, ProviderTestResult
 from .url_validation import pin_provider_base_url
 
+# A single no-argument tool used only by the connection probe. The probe is what
+# proves tool_calling/tool_result, which previously had no writer at all.
+PROBE_TOOL = [{
+    "type": "function",
+    "function": {
+        "name": "codeatlas_probe",
+        "description": "连接检测专用工具。收到请求时调用它并回传 ok。",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+}]
+PROBE_INSTRUCTION = "请调用 codeatlas_probe 工具，不要直接回答。"
+
 
 class OpenAICompatibleChatProvider:
     def __init__(self, base_url: str, api_key: str, timeout_seconds: float = 120):
@@ -86,7 +98,6 @@ class OpenAICompatibleChatProvider:
             if not basic.message.get("content"):
                 raise ValueError("基础聊天未返回文本")
             capabilities["chat"] = "verified"
-            return ProviderTestResult(True, status="verified", capabilities=capabilities)
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             transient = status in {408, 429} or status >= 500
@@ -99,3 +110,45 @@ class OpenAICompatibleChatProvider:
         except (ValueError, KeyError, TypeError):
             capabilities["chat"] = "failed"
             return ProviderTestResult(False, "聊天连接验证未通过", "failed", capabilities)
+
+        # Chat is admitted on plain chat alone. Tools are optional capability: a model that
+        # cannot complete the probe stays usable, and tool admission reads the flags below.
+        capabilities.update(await self._probe_tools(model))
+        return ProviderTestResult(True, status="verified", capabilities=capabilities)
+
+    async def _probe_tools(self, model: str) -> dict[str, str]:
+        capabilities = {"tool_calling": "unknown", "tool_result": "unknown"}
+        messages: list[dict] = [{"role": "user", "content": PROBE_INSTRUCTION}]
+        try:
+            turn = await self.complete(messages, model, tools=PROBE_TOOL, max_tokens=256)
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            transient = status in {408, 429} or status >= 500
+            capabilities["tool_calling"] = "unknown" if transient else "unsupported"
+            return capabilities
+        except httpx.HTTPError:
+            return capabilities
+        except (ValueError, KeyError, TypeError):
+            capabilities["tool_calling"] = "failed"
+            return capabilities
+        calls = turn.tool_calls
+        if len(calls) != 1 or (calls[0].get("function") or {}).get("name") != "codeatlas_probe":
+            capabilities["tool_calling"] = "failed"
+            return capabilities
+        capabilities["tool_calling"] = "verified"
+        messages.extend([turn.message, {"role": "tool", "tool_call_id": calls[0]["id"], "content": '{"ok": true}'}])
+        try:
+            final = await self.complete(messages, model, max_tokens=256)
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            transient = status in {408, 429} or status >= 500
+            capabilities["tool_result"] = "unknown" if transient else "failed"
+            return capabilities
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            capabilities["tool_result"] = "failed"
+            return capabilities
+        if not (final.message.get("content") or "").strip():
+            capabilities["tool_result"] = "failed"
+            return capabilities
+        capabilities["tool_result"] = "verified"
+        return capabilities

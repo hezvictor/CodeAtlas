@@ -20,7 +20,13 @@ export function modelIsChatReady(model: CapabilityModel) {
   return model.status === "verified" && model.capabilities?.chat === "verified";
 }
 export function capabilityLabel(model: CapabilityModel) {
-  if (modelIsChatReady(model)) return "连接成功";
+  if (modelIsChatReady(model)) {
+    const capabilities = model.capabilities || {};
+    if (capabilities.tool_calling === "verified" && capabilities.tool_result === "verified") return "连接成功 · 支持知识库补查";
+    if (capabilities.tool_calling === "unsupported") return "连接成功 · 服务商不支持工具";
+    if (capabilities.tool_calling === "failed" || capabilities.tool_result === "failed") return "连接成功 · 仅普通聊天";
+    return "连接成功 · 工具能力未验证";
+  }
   return ({ incomplete: "检测未完成，请重试", failed: "连接验证失败", invalid: "连接不可用" } as Record<string, string>)[model.status] || "待检测连接";
 }
 

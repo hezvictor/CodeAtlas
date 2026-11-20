@@ -41,6 +41,11 @@ SAFE_ERRORS = {"CONTEXT_CAPACITY_UNKNOWN", "CONTEXT_CAPACITY_EXCEEDED", "TEMPORA
                "MODEL_TOOL_PROTOCOL_ERROR", "RUN_BUDGET_EXCEEDED", "TEMPORARY_CONTEXT_LOST"}
 
 
+def tools_allowed(capabilities: dict | None) -> bool:
+    """Tool admission needs both probe results; chat-only models stay usable."""
+    return all((capabilities or {}).get(key) == "verified" for key in ("tool_calling", "tool_result"))
+
+
 async def active_run(session, cid, uid):
     return await session.scalar(select(ChatRun).where(ChatRun.conversation_id == cid, ChatRun.user_id == uid,
                                                      ChatRun.status.in_(ACTIVE)).order_by(ChatRun.created_at.desc()))
@@ -255,7 +260,7 @@ async def process_chat_run(ctx, run_id):
                              decrypt_secret(connection.api_key_ciphertext, connection.api_key_nonce))
                 model_name, capacity = model.name, model.context_window_tokens
             runtime = AgentRuntime(provider, model_name, load, save, emit, search, read, capacity=capacity,
-                allow_tools=all((model.capabilities or {}).get(key) == "verified" for key in ("tool_calling", "tool_result")),
+                allow_tools=tools_allowed(model.capabilities),
                 stop_event=stop_event, max_models=settings.agent_max_model_calls, max_tools=settings.agent_max_tool_calls,
                 max_rounds=settings.agent_max_tool_rounds, tool_timeout=settings.agent_tool_timeout_seconds,
                 reserve_model=lambda: reserve(ChatRun.model_calls, settings.agent_max_model_calls),

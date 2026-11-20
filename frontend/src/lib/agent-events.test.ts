@@ -16,5 +16,12 @@ test("verified chat connection is ready without tool capability", () => {
   assert.equal(modelIsChatReady({ status: "verified", capabilities: { chat: "verified" } }), true);
   assert.equal(modelIsChatReady({ status: "verified", capabilities: {} }), false);
   assert.equal(capabilityLabel({ status: "incomplete" }), "检测未完成，请重试");
-  assert.equal(capabilityLabel({ status: "verified", capabilities: { chat: "verified" } }), "连接成功");
+  assert.equal(capabilityLabel({ status: "verified", capabilities: { chat: "verified" } }), "连接成功 · 工具能力未验证");
+});
+
+test("capability label distinguishes tool support from chat-only models", () => {
+  assert.equal(capabilityLabel({ status: "verified", capabilities: { chat: "verified", tool_calling: "verified", tool_result: "verified" } }), "连接成功 · 支持知识库补查");
+  assert.equal(capabilityLabel({ status: "verified", capabilities: { chat: "verified", tool_calling: "unsupported", tool_result: "unknown" } }), "连接成功 · 服务商不支持工具");
+  assert.equal(capabilityLabel({ status: "verified", capabilities: { chat: "verified", tool_calling: "failed", tool_result: "unknown" } }), "连接成功 · 仅普通聊天");
+  assert.equal(capabilityLabel({ status: "verified", capabilities: { chat: "verified", tool_calling: "verified", tool_result: "unknown" } }), "连接成功 · 工具能力未验证");
 });

@@ -1,4 +1,4 @@
-﻿import json
+import json
 
 import httpx
 import pytest
@@ -17,18 +17,80 @@ def install_transport(monkeypatch, handler):
 
 
 @pytest.mark.asyncio
-async def test_plain_chat_response_verifies_connection_without_tool_probe(monkeypatch):
+async def test_chat_and_tool_probe_verify_full_capabilities(monkeypatch):
     requests = []
+
     def handle(request):
-        requests.append(json.loads(request.content))
+        body = json.loads(request.content)
+        requests.append(body)
+        if "tools" in body:
+            return httpx.Response(200, json={"choices": [{"message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "probe-1", "type": "function",
+                                "function": {"name": "codeatlas_probe", "arguments": "{}"}}],
+            }}]})
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+
     install_transport(monkeypatch, handle)
     result = await OpenAICompatibleChatProvider("https://example.test/v1", "secret").test_model("model")
+
     assert result.ok is True
     assert result.status == "verified"
-    assert result.capabilities == {"chat": "verified"}
-    assert len(requests) == 1
+    assert result.capabilities == {"chat": "verified", "tool_calling": "verified", "tool_result": "verified"}
+    assert len(requests) == 3
     assert "tools" not in requests[0]
+    assert requests[1]["tools"][0]["function"]["name"] == "codeatlas_probe"
+    assert requests[2]["messages"][-1]["role"] == "tool"
+    assert requests[2]["messages"][-1]["tool_call_id"] == "probe-1"
+
+
+@pytest.mark.asyncio
+async def test_model_that_ignores_the_probe_stays_chat_only(monkeypatch):
+    def handle(request):
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+
+    install_transport(monkeypatch, handle)
+    result = await OpenAICompatibleChatProvider("https://example.test/v1", "secret").test_model("model")
+
+    assert result.ok is True
+    assert result.status == "verified"
+    assert result.capabilities == {"chat": "verified", "tool_calling": "failed", "tool_result": "unknown"}
+
+
+@pytest.mark.asyncio
+async def test_tool_result_failure_keeps_chat_admitted(monkeypatch):
+    def handle(request):
+        body = json.loads(request.content)
+        if any(message.get("role") == "tool" for message in body["messages"]):
+            return httpx.Response(500, json={"error": {"message": "server error"}})
+        if "tools" in body:
+            return httpx.Response(200, json={"choices": [{"message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "probe-1", "type": "function",
+                                "function": {"name": "codeatlas_probe", "arguments": "{}"}}],
+            }}]})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+
+    install_transport(monkeypatch, handle)
+    result = await OpenAICompatibleChatProvider("https://example.test/v1", "secret").test_model("model")
+
+    assert result.ok is True
+    assert result.status == "verified"
+    assert result.capabilities == {"chat": "verified", "tool_calling": "verified", "tool_result": "unknown"}
+
+
+@pytest.mark.asyncio
+async def test_tool_probe_rate_limit_is_unknown_not_unsupported(monkeypatch):
+    def handle(request):
+        if "tools" in json.loads(request.content):
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"}}]})
+
+    install_transport(monkeypatch, handle)
+    result = await OpenAICompatibleChatProvider("https://example.test/v1", "secret").test_model("model")
+
+    assert result.ok is True
+    assert result.capabilities == {"chat": "verified", "tool_calling": "unknown", "tool_result": "unknown"}
 
 
 @pytest.mark.asyncio
@@ -75,8 +137,9 @@ async def test_provider_without_tools_can_pass_connection_verification(monkeypat
 
     install_transport(monkeypatch, handle)
     result = await OpenAICompatibleChatProvider("https://example.test/v1", "secret").test_model("model")
+    assert result.ok is True
     assert result.status == "verified"
-    assert result.capabilities == {"chat": "verified"}
+    assert result.capabilities == {"chat": "verified", "tool_calling": "unsupported", "tool_result": "unknown"}
 
 
 @pytest.mark.asyncio

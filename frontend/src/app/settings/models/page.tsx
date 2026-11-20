@@ -110,7 +110,7 @@ export default function ModelSettingsPage() {
   async function testModel(connectionId: string, modelId: string) {
     if (testingModel) return;
     setTestingModel(modelId); setError("");
-    setMessage("正在检测聊天连接，会发送一次测试请求并产生少量模型费用。");
+    setMessage("正在检测聊天与工具能力（最多 3 次测试请求），会产生少量模型费用。");
     try {
       const data = await responseJson<Model>(await apiFetch(`${API}/model-connections/${connectionId}/models/${modelId}/test`, { method: "POST", headers: headers() }));
       setMessage(capabilityLabel(data)); await load();
@@ -161,7 +161,7 @@ export default function ModelSettingsPage() {
     <main className="workspace model-settings-page">
       <div className="eyebrow">MODEL SETTINGS</div>
       <h1 className="page-title">模型配置</h1>
-      <p className="sub">聊天页面仅显示连接检测成功的模型。修改地址或 Key 后需重新检测。检测只验证普通聊天连接。</p>
+      <p className="sub">聊天页面仅显示连接检测成功的模型。修改地址或 Key 后需重新检测。检测会验证普通聊天，并尝试一次工具调用以确认能否参与知识库补查。</p>
       <section className="panel profile-form">
         <h3>{editingId ? "编辑模型连接" : "添加模型连接"}</h3>
         <form className="model-connection-form" onSubmit={saveConnection}>

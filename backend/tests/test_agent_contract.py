@@ -1,4 +1,4 @@
-﻿from types import SimpleNamespace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -28,3 +28,13 @@ async def test_chat_verified_model_can_be_used_without_tool_capability():
         async def execute(self, statement):
             return SimpleNamespace(first=lambda: (model, connection))
     assert await resolve_chat_model(Session(), SimpleNamespace(selected_chat_model_id=None), uuid4(), uuid4()) == (model, connection)
+
+
+def test_tools_need_both_probe_results_before_the_model_is_offered_them():
+    from app.chat_runtime.service import tools_allowed
+
+    assert tools_allowed({"chat": "verified", "tool_calling": "verified", "tool_result": "verified"}) is True
+    assert tools_allowed({"chat": "verified"}) is False
+    assert tools_allowed({"chat": "verified", "tool_calling": "verified", "tool_result": "unknown"}) is False
+    assert tools_allowed({"chat": "verified", "tool_calling": "unsupported", "tool_result": "unknown"}) is False
+    assert tools_allowed(None) is False
