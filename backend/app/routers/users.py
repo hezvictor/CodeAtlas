@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import uuid
 from functools import partial
@@ -27,6 +28,31 @@ def validate_avatar_bytes(content_type: str, data: bytes) -> None:
     }
     if not signatures.get(content_type, False):
         raise HTTPException(400, "Uploaded file is not a valid image")
+
+def avatar_bucket_policy(bucket: str) -> str:
+    """Avatars are rendered from a plain browser URL, so anonymous GetObject is required."""
+    return json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": ["*"]},
+            "Action": ["s3:GetObject"],
+            "Resource": [f"arn:aws:s3:::{bucket}/*"],
+        }],
+    })
+
+
+async def ensure_avatar_bucket(client, bucket: str) -> None:
+    try:
+        await asyncio.to_thread(partial(client.head_bucket, Bucket=bucket))
+    except client.exceptions.ClientError:
+        await asyncio.to_thread(partial(client.create_bucket, Bucket=bucket))
+    try:
+        await asyncio.to_thread(partial(client.put_bucket_policy, Bucket=bucket, Policy=avatar_bucket_policy(bucket)))
+    except Exception:
+        # A missing policy degrades to a broken image, never a failed upload.
+        logger.warning("failed to apply avatar bucket public-read policy", extra={"bucket": bucket})
+
 
 async def get_user(uid, session):
     user = await session.get(User, uid)
@@ -73,10 +99,7 @@ async def upload_avatar(file: UploadFile = File(...), uid=Depends(current_user_i
     validate_avatar_bytes(file.content_type, data)
     object_key = f"avatars/{uid}/{uuid.uuid4()}.{file.content_type.split('/')[-1]}"
     client = boto3.client("s3", endpoint_url=settings.s3_endpoint, aws_access_key_id=settings.minio_root_user, aws_secret_access_key=settings.minio_root_password, region_name=settings.s3_region)
-    try:
-        await asyncio.to_thread(partial(client.head_bucket, Bucket=settings.avatar_bucket))
-    except client.exceptions.ClientError:
-        await asyncio.to_thread(partial(client.create_bucket, Bucket=settings.avatar_bucket))
+    await ensure_avatar_bucket(client, settings.avatar_bucket)
     await asyncio.to_thread(partial(client.put_object, Bucket=settings.avatar_bucket, Key=object_key, Body=data, ContentType=file.content_type))
     user = await get_user(uid, session)
     old_avatar_key = None
