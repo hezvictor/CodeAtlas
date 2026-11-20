@@ -89,7 +89,7 @@ npm run typecheck
 npm run build
 ```
 
-数据库集成测试需要 `infra/compose.agent-test.yml` 提供的专用测试库（设置 `RUN_LIFECYCLE_INTEGRATION=1`），未提供时相关用例跳过。
+数据库集成测试需要 `infra/compose.agent-test.yml` 提供的专用测试库（同时设置 `RUN_LIFECYCLE_INTEGRATION=1` 与 `RUN_AGENT_INTEGRATION=1`，数据库名须为 `codeatlas_agent_test`），未提供时相关用例跳过。`.github/workflows/ci.yml` 已按此配置在 CI 中执行，并期望零跳过。
 
 前端动画回归需先在本机 3100 端口启动前端，再在仓库根目录运行：
 
