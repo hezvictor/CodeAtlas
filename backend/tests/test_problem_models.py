@@ -1,14 +1,15 @@
 ﻿import pytest
 
 
-def test_problem_model_exposes_search_and_ownership_fields():
+def test_problem_model_exposes_ownership_fields_without_dead_search_column():
     from app.models import Problem
 
     problem = Problem(title="A+B", source_type="system", difficulty="入门", tags=["基础输入输出"])
 
     assert problem.owner_user_id is None
     assert problem.tags == ["基础输入输出"]
-    assert "ix_problems_search_vector" in {index.name for index in Problem.__table__.indexes}
+    assert "ix_problems_search_vector" not in {index.name for index in Problem.__table__.indexes}
+    assert "search_vector" not in Problem.__table__.columns
 
 
 def test_chat_request_accepts_acm_modes_and_rejects_unknown_mode():

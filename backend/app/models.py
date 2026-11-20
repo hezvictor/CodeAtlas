@@ -74,7 +74,6 @@ class Message(Base):
     chat_model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     model_name_snapshot: Mapped[str | None] = mapped_column(String(200))
     duration_ms: Mapped[int | None] = mapped_column()
-    first_token_latency_ms: Mapped[int | None] = mapped_column()
     problem_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("problems.id", ondelete="SET NULL"), index=True)
     mode: Mapped[str] = mapped_column(String(30), default="normal")
     solution_language: Mapped[str | None] = mapped_column(String(20))
@@ -86,7 +85,6 @@ class Problem(Base):
     __table_args__ = (
         Index("ix_problems_owner_id", "owner_user_id"),
         Index("ix_problems_source_difficulty", "source_type", "difficulty"),
-        Index("ix_problems_search_vector", "search_vector", postgresql_using="gin"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -102,7 +100,6 @@ class Problem(Base):
     examples: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     constraints: Mapped[str] = mapped_column(Text, nullable=False)
     supported_languages: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    search_vector: Mapped[str | None] = mapped_column(TSVECTOR)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

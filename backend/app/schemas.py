@@ -111,7 +111,7 @@ class DashboardResponse(BaseModel):
 class MessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID; conversation_id: uuid.UUID; role: str; content: str; status: str; model: str | None; chat_model_id: uuid.UUID | None = None; model_name_snapshot: str | None = None; retrieved_chunk_ids: list[uuid.UUID]
-    duration_ms: int | None; first_token_latency_ms: int | None; problem_id: uuid.UUID | None
+    duration_ms: int | None; problem_id: uuid.UUID | None
     mode: str; solution_language: str | None; created_at: datetime; position: int
 class MessagePage(BaseModel):
     items: list[MessageResponse]
