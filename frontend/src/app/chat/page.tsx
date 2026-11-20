@@ -60,6 +60,7 @@ export default function ChatPage() {
   const [hasMore, setHasMore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const conversationSelectionRef = useRef(new ConversationSelection());
   const submitGateRef = useRef(new ChatSubmitGate());
   const auth = useCallback(() => ({ Authorization: `Bearer ${token}` }), [token]);
@@ -147,7 +148,14 @@ export default function ChatPage() {
   }, [token, auth]);
 
   useEffect(() => {
-    if (!conversationSelectionRef.current.select(active?.id || null)) return;
+    if (!sidebarOpen) return;
+    const close = (event: KeyboardEvent) => { if (event.key === "Escape") setSidebarOpen(false); };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    if (conversationSelectionRef.current.select(active?.id || null)) return;
     cancelReader();
     if (!active || !token) return;
     const conversationId = active.id;
@@ -184,7 +192,17 @@ export default function ChatPage() {
   }
 
   function createDraft() {
+    setSidebarOpen(false);
     setActive(null); setDraft(createDraftConversation()); setMessages([]); setMode("normal"); setSolutionLanguage(null); setSelectedProblem(null); setSelectedChatModelId(chatModels.find(model => model.is_default)?.id || chatModels[0]?.id || ""); setCitations([]); setRetrievalStatus("not_requested"); setSessionFiles([]);
+  }
+
+  function selectConversation(conversation: Conversation) {
+    if (selectedIds.length) {
+      setSelectedIds(ids => ids.includes(conversation.id) ? ids.filter(id => id !== conversation.id) : [...ids, conversation.id]);
+      return;
+    }
+    setActive(conversation);
+    setSidebarOpen(false);
   }
 
   async function ensureConversation(text: string) {
@@ -294,20 +312,22 @@ export default function ChatPage() {
   return <>
     <Navbar />
     <main className="chat-layout">
-      <aside className="chat-side">
+      {sidebarOpen && <button className="chat-scrim" type="button" aria-label="关闭会话列表" onClick={() => setSidebarOpen(false)} />}
+      <aside className="chat-side" data-open={sidebarOpen ? "true" : "false"}>
+        <button className="chat-menu-toggle icon-button" type="button" onClick={() => setSidebarOpen(false)}>收起会话列表 ×</button>
         <button className="pill fill" onClick={createDraft}>＋ 新建会话</button>
         {selectedIds.length > 0 && <div className="bulk-head"><span>已选 {selectedIds.length} 个会话</span><button aria-label="退出多选" onClick={() => setSelectedIds([])}>×</button></div>}
         <div className="side-title">最近会话</div>
         {conversations.map(conversation => <div className={`conversation-row ${active?.id === conversation.id ? "active" : ""}`} key={conversation.id}>
           {selectedIds.length > 0 && <input type="checkbox" aria-label={`选择${conversation.title}`} checked={selectedIds.includes(conversation.id)} onChange={event => setSelectedIds(ids => event.target.checked ? [...ids, conversation.id] : ids.filter(id => id !== conversation.id))} />}
-          {editingId === conversation.id ? <form className="conversation-edit-form" onSubmit={event => { event.preventDefault(); const title = editTitle.trim(); if (title) patchConversation(conversation, { title }); setEditingId(null); }}><input className="conversation-edit" aria-label="会话名称" autoFocus value={editTitle} maxLength={200} onChange={event => setEditTitle(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setEditingId(null); }} /></form> : <button className="side-item" onClick={() => selectedIds.length ? setSelectedIds(ids => ids.includes(conversation.id) ? ids.filter(id => id !== conversation.id) : [...ids, conversation.id]) : setActive(conversation)}>{conversation.pinned ? "⌃ " : ""}{conversation.title}</button>}
+          {editingId === conversation.id ? <form className="conversation-edit-form" onSubmit={event => { event.preventDefault(); const title = editTitle.trim(); if (title) patchConversation(conversation, { title }); setEditingId(null); }}><input className="conversation-edit" aria-label="会话名称" autoFocus value={editTitle} maxLength={200} onChange={event => setEditTitle(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setEditingId(null); }} /></form> : <button className="side-item" onClick={() => selectConversation(conversation)}>{conversation.pinned ? "⌃ " : ""}{conversation.title}</button>}
           <button className="conversation-more" aria-label="会话操作" onClick={event => { event.stopPropagation(); setMenuId(menuId === conversation.id ? null : conversation.id); }}>•••</button>
           {menuId === conversation.id && <ConversationMenu pinned={Boolean(conversation.pinned)} onClose={() => setMenuId(null)} onRename={() => { setEditingId(conversation.id); setEditTitle(conversation.title); }} onTogglePin={() => patchConversation(conversation, { pinned: !conversation.pinned })} onMultiSelect={() => setSelectedIds([conversation.id])} onDelete={() => { if (window.confirm(`删除会话“${conversation.title}”？`)) remove([conversation.id]); }} />}
         </div>)}
         {selectedIds.length > 0 && <div className="bulk-actions"><button onClick={() => bulkPin("pin")}>置顶</button><button onClick={() => bulkPin("unpin")}>取消置顶</button><button className="danger" onClick={() => { if (window.confirm(`删除选中的 ${selectedIds.length} 个会话？`)) remove(selectedIds); }}>删除</button></div>}
       </aside>
       <section className="chat-main">
-        <header className="chat-head"><div><b>{current.title}</b><div className="muted" style={{ fontSize: 11, marginTop: 4 }}>私人会话 · {chatModeLabels[mode]}</div></div>
+        <header className="chat-head"><button className="chat-menu-toggle icon-button" type="button" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(value => !value)}>☰ 会话</button><div><b>{current.title}</b><div className="muted" style={{ fontSize: 11, marginTop: 4 }}>私人会话 · {chatModeLabels[mode]}</div></div>
           <div className="chat-controls"><label className="mode-select">模型<select aria-label="选择聊天模型" value={selectedChatModelId} disabled={running || waiting} onChange={event => setSelectedChatModelId(event.target.value)}><option value="">选择模型</option>{chatModels.map(model => <option key={model.id} value={model.id}>{model.connection_name || "连接"} / {model.name}</option>)}</select></label><ModeSelector mode={mode} open={modeOpen} disabled={running} onToggle={() => setModeOpen(value => !value)} onChange={next => { setMode(next); setModeOpen(false); if (next === "acm_solution") setLanguageOpen(true); }} /></div>
         </header>
         <div className="messages">
