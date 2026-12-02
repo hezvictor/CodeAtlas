@@ -4,11 +4,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV PATH="/app/.venv/bin:$PATH"
 COPY pyproject.toml uv.lock ./
 RUN pip install --no-cache-dir --timeout 120 --retries 5 --index-url https://mirrors.cloud.tencent.com/pypi/simple/ uv==0.8.13 \
-    && uv sync --frozen --no-dev --no-install-project --no-cache --default-index https://mirrors.cloud.tencent.com/pypi/simple/
-RUN UV_HTTP_TIMEOUT=180 UV_HTTP_RETRIES=5 uv sync --frozen --group dev --no-install-project --no-cache --default-index https://mirrors.cloud.tencent.com/pypi/simple/
+    && uv sync --frozen --group dev --no-install-project --no-cache --default-index https://mirrors.cloud.tencent.com/pypi/simple/
 ENV PYTHONPATH=/app
 COPY app ./app
 COPY migrations ./migrations
 COPY tests ./tests
 COPY alembic.ini .
-CMD ["pytest", "-q"]
+# 默认只跑不依赖外部服务的单元测试；集成测试由 compose 传入 -m integration 或直接跑全量。
+CMD ["pytest", "-q", "-p", "no:cacheprovider", "-m", "not integration"]

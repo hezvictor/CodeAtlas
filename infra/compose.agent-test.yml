@@ -1,4 +1,6 @@
-﻿services:
+# 隔离的自动化测试依赖：只供 pytest 使用，绝不与 docker-compose.yml 的开发数据混用。
+# 启动：docker compose -p codeatlas-test -f infra/compose.agent-test.yml up -d
+services:
   postgres:
     image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
     environment:
@@ -7,12 +9,58 @@
       POSTGRES_DB: codeatlas_agent_test
     ports: ["127.0.0.1:55439:5432"]
     tmpfs: ["/var/lib/postgresql/data"]
-    healthcheck: {test: ["CMD-SHELL", "pg_isready -U agent_test -d codeatlas_agent_test"], interval: 2s, timeout: 3s, retries: 20}
+    healthcheck:
+      {
+        test: ["CMD-SHELL", "pg_isready -U agent_test -d codeatlas_agent_test"],
+        interval: 2s,
+        timeout: 3s,
+        retries: 20,
+      }
+
   redis:
     image: redis@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf
     ports: ["127.0.0.1:56379:6379"]
     command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      { test: ["CMD", "redis-cli", "ping"], interval: 2s, timeout: 3s, retries: 20 }
+
   ephemeral:
     image: redis@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf
     ports: ["127.0.0.1:56380:6379"]
-    command: ["redis-server", "--appendonly", "no", "--save", "", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "no",
+        "--save",
+        "",
+        "--maxmemory",
+        "128mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    healthcheck:
+      { test: ["CMD", "redis-cli", "ping"], interval: 2s, timeout: 3s, retries: 20 }
+
+  minio:
+    image: codeatlas-minio:RELEASE.2025-10-15T17-29-55Z
+    build: ./minio
+    environment:
+      MINIO_ROOT_USER: agent_test
+      MINIO_ROOT_PASSWORD: isolated-test-only
+    ports: ["127.0.0.1:59000:9000", "127.0.0.1:59001:9001"]
+    tmpfs: ["/data"]
+    command: server /data --console-address ":9001"
+    healthcheck:
+      {
+        test:
+          [
+            "CMD",
+            "python",
+            "-c",
+            "import urllib.request; urllib.request.urlopen('http://localhost:9000/minio/health/live')",
+          ],
+        interval: 2s,
+        timeout: 3s,
+        retries: 30,
+      }

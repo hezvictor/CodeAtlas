@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   backend-unit:
+    name: 后端单元测试
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -26,38 +27,38 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen --group dev
       - run: uv run ruff check app tests --no-cache
-      - run: uv run python -m pytest -q -p no:cacheprovider
+      # 集成用例由下一个 job 用真实依赖执行，这里显式 deselect，避免出现 skip。
+      - run: uv run python -m pytest -q -p no:cacheprovider -m "not integration"
 
   backend-integration:
+    name: 后端集成测试
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: backend
     env:
-      DATABASE_URL: postgresql+asyncpg://agent_test:isolated-test-only@127.0.0.1:55439/codeatlas_agent_test
-      REDIS_URL: redis://127.0.0.1:56379/0
-      EPHEMERAL_REDIS_URL: redis://127.0.0.1:56380/0
-      JWT_SECRET_KEY: ci-test-jwt-secret-key-0123456789abcdef
-      MODEL_CREDENTIAL_ENCRYPTION_KEY: ci-test-model-credential-key-0123456789
-      RUN_AGENT_INTEGRATION: "1"
-      RUN_LIFECYCLE_INTEGRATION: "1"
+      TEST_DATABASE_URL: postgresql+asyncpg://agent_test:isolated-test-only@127.0.0.1:55439/codeatlas_agent_test
+      TEST_REDIS_URL: redis://127.0.0.1:56379/0
+      TEST_EPHEMERAL_REDIS_URL: redis://127.0.0.1:56380/0
+      TEST_S3_ENDPOINT: http://127.0.0.1:59000
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           version: "0.8.13"
           enable-cache: true
-      - name: Start isolated test services
+      - name: 启动隔离测试依赖
         working-directory: .
-        run: docker compose -p codeatlas-ci -f infra/compose.agent-test.yml up -d
-      - name: Wait for postgres and both redis instances
+        run: docker compose -p codeatlas-test -f infra/compose.agent-test.yml up -d --build
+      - name: 等待 PostgreSQL / Redis / MinIO 就绪
         working-directory: .
         run: |
-          compose="docker compose -p codeatlas-ci -f infra/compose.agent-test.yml"
-          for attempt in $(seq 1 40); do
-            if $compose exec -T redis redis-cli ping | grep -q PONG \
+          compose="docker compose -p codeatlas-test -f infra/compose.agent-test.yml"
+          for attempt in $(seq 1 60); do
+            if $compose exec -T postgres pg_isready -U agent_test -d codeatlas_agent_test \
+              && $compose exec -T redis redis-cli ping | grep -q PONG \
               && $compose exec -T ephemeral redis-cli ping | grep -q PONG \
-              && $compose exec -T postgres pg_isready -U agent_test -d codeatlas_agent_test; then
+              && $compose exec -T minio python -c "import urllib.request; urllib.request.urlopen('http://localhost:9000/minio/health/live')"; then
               echo "test services ready"
               exit 0
             fi
@@ -68,14 +69,21 @@ jobs:
           exit 1
       - run: uv sync --frozen --group dev
       - run: uv run python -m alembic upgrade head
-      - name: Integration tests (0 skipped expected)
-        run: uv run python -m pytest -q -p no:cacheprovider
-      - name: Stop test services
+      # 集成 job 跑全量并卡覆盖率：任何 skip 都视为失败。
+      # 74 是当前测得的真实水位（75%），留一点余量避免不同环境的舍入差异；
+      # 80% 仍是目标，缺口集中在 chat_runtime/service.py、knowledge_documents.py 与 model_connections.py 的错误分支。
+      - name: 全量测试与覆盖率门槛
+        run: |
+          uv run python -m pytest -q -p no:cacheprovider \
+            --cov=app --cov-report=term-missing --cov-fail-under=74 \
+            -W error::pytest.PytestUnraisableExceptionWarning
+      - name: 停止测试依赖
         if: always()
         working-directory: .
-        run: docker compose -p codeatlas-ci -f infra/compose.agent-test.yml down -v
+        run: docker compose -p codeatlas-test -f infra/compose.agent-test.yml down -v
 
   frontend:
+    name: 前端测试
     runs-on: ubuntu-latest
     defaults:
       run:

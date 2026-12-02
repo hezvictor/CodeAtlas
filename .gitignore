@@ -16,3 +16,8 @@ coverage/
 uploads/
 .build-context/
 .idea/
+
+# ¸²¸ÇÂÊ²úÎï
+.coverage
+.coverage.*
+htmlcov/

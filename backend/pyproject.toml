@@ -30,6 +30,7 @@ dependencies = [
 dev = [
     "pytest>=8,<9",
     "pytest-asyncio>=0.24,<1",
+    "pytest-cov>=6,<8",
     "httpx>=0.27,<1",
     "ruff>=0.8,<1",
     "fakeredis>=2.38.0",
@@ -49,3 +50,15 @@ ignore = ["B008", "E701", "E702"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "integration: 需要真实 PostgreSQL / Redis / MinIO 的用例（由 infra/compose.agent-test.yml 提供）",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["app"]
+omit = ["app/__init__.py", "app/*/__init__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
