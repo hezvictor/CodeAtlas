@@ -1,0 +1,89 @@
+﻿export type ModelKind = "chat" | "embedding" | "reranker";
+
+export type ModelConfig = {
+  id: string;
+  kind: ModelKind;
+  name: string;
+  base_url: string;
+  model_name: string;
+  context_window_tokens: number | null;
+  enabled: boolean;
+  status: string;
+  verification_error: string | null;
+  last_tested_at: string | null;
+  has_api_key: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export const MODEL_KINDS: { id: ModelKind; label: string; description: string }[] = [
+  {
+    id: "chat",
+    label: "聊天模型",
+    description: "聊天、题目分析和 ACM 模式都使用这里启用的卡片。一次只能启用一张。",
+  },
+  {
+    id: "embedding",
+    label: "Embedding 模型",
+    description: "知识库索引和检索使用这里启用的卡片。当前数据库向量维度固定为 1024；更换模型后建议重建已有索引。",
+  },
+  {
+    id: "reranker",
+    label: "Reranker",
+    description: "可选。启用后参与知识库检索重排；没有启用时自动使用 RRF 排序。",
+  },
+];
+
+export function statusLabel(status: string): string {
+  return ({
+    verified: "连接成功",
+    unsupported: "不支持自动测试",
+    failed: "连接失败",
+    unverified: "待测试",
+  } as Record<string, string>)[status] || "待测试";
+}
+
+export function statusTone(status: string): "ready" | "warning" | "error" | "idle" {
+  if (status === "verified") return "ready";
+  if (status === "unsupported") return "warning";
+  if (status === "failed") return "error";
+  return "idle";
+}
+
+export function canEnable(status: string): boolean {
+  return status === "verified" || status === "unsupported";
+}
+
+export function configsOfKind(configs: ModelConfig[], kind: ModelKind): ModelConfig[] {
+  return configs.filter(config => config.kind === kind);
+}
+
+export function enabledConfig(configs: ModelConfig[], kind: ModelKind): ModelConfig | undefined {
+  return configsOfKind(configs, kind).find(config => config.enabled);
+}
+
+export function enabledSummary(configs: ModelConfig[], kind: ModelKind): string {
+  const current = enabledConfig(configs, kind);
+  return current ? `当前启用：${current.name}` : "当前没有启用卡片";
+}
+
+export function formatContextWindow(tokens: number | null): string {
+  if (!tokens) return "";
+  if (tokens >= 1000) return `${Math.round(tokens / 1000)}k 上下文`;
+  return `${tokens} tokens`;
+}
+
+export function formatTestedAt(value: string | null): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return `最近测试 ${date.toLocaleString("zh-CN", { hour12: false })}`;
+}
+
+export function parseContextWindow(value: string): number | null | undefined {
+  const text = value.trim();
+  if (!text) return null;
+  const tokens = Number(text);
+  if (!Number.isInteger(tokens) || tokens < 256 || tokens > 2_000_000) return undefined;
+  return tokens;
+}

@@ -13,7 +13,15 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, select, update
 
-from app.models import ChatModel, ChatRun, Citation, Conversation, Message, ModelConnection
+from app.models import (
+    ChatRun,
+    Citation,
+    Conversation,
+    Document,
+    Message,
+    MessageSource,
+    ModelConfig,
+)
 from app.routers import conversations as conversations_router
 
 pytestmark = pytest.mark.integration
@@ -43,23 +51,22 @@ async def create_conversation(client, headers, **overrides):
 
 
 async def seed_model(session, user_id):
-    """为指定用户建一条可用连接与已验证 chat model。"""
+    """为指定用户建一张已测试并启用的聊天卡片（同一用户复用一张）。"""
+    existing = await session.scalar(select(ModelConfig).where(
+        ModelConfig.user_id == user_id, ModelConfig.kind == "chat", ModelConfig.enabled.is_(True)))
+    if existing:
+        return existing
     suffix = uuid.uuid4().hex[:8]
-    connection = ModelConnection(
+    model = ModelConfig(
         user_id=user_id,
+        kind="chat",
         name=f"conn-{suffix}",
         base_url="http://127.0.0.1:9/v1",
+        model_name=f"model-{suffix}",
         api_key_ciphertext="ciphertext",
         api_key_nonce="nonce",
-        status="active",
-    )
-    session.add(connection)
-    await session.flush()
-    model = ChatModel(
-        connection_id=connection.id,
-        name=f"model-{suffix}",
+        enabled=True,
         status="verified",
-        capabilities={"chat": "verified", "tool_calling": "verified", "tool_result": "verified"},
         context_window_tokens=8000,
     )
     session.add(model)
@@ -119,7 +126,6 @@ async def seed_run(
         conversation_id=conversation.id,
         message_id=assistant_message.id,
         user_message_id=user_message.id,
-        chat_model_id=model.id,
         status=status,
         owner=owner,
         locked_at=datetime.now(UTC) if status == "running" else None,
@@ -178,7 +184,6 @@ async def test_create_list_and_user_isolation(client, session, user, other_user)
     assert first["title"] == "第一个会话"
     assert first["mode"] == "normal"
     assert first["pinned"] is False
-    assert first["selected_chat_model_id"] is None
 
     second = await create_conversation(client, user.headers, title="ACM 分析", mode="acm_analysis")
     assert second["mode"] == "acm_analysis"
@@ -643,7 +648,7 @@ async def test_stream_requires_configured_chat_model(client, session, user):
     )
 
     assert response.status_code == 409
-    assert "configure" in response.json()["message"]
+    assert "启用" in response.json()["message"]
     assert (
         await session.scalar(
             select(func.count()).select_from(Message).where(Message.conversation_id == cid)
@@ -658,45 +663,30 @@ async def test_stream_requires_configured_chat_model(client, session, user):
     )
 
 
-async def test_stream_rejects_unavailable_models(client, session, user, other_user):
-    """他人模型与未验证模型都返回 409 且不泄露模型细节。"""
+async def test_stream_only_uses_the_current_users_enabled_card(client, session, user, other_user):
+    """他人的启用卡片和不属于自己的卡片都不会被采用，返回通用 409。"""
     created = await create_conversation(client, user.headers)
-    foreign_model = await seed_model(session, other_user.id)
+    await seed_model(session, other_user.id)
 
     foreign = await client.post(
-        f"{API}/{created['id']}/messages/stream",
-        json={"content": "你好", "chat_model_id": str(foreign_model.id)},
-        headers=user.headers,
+        f"{API}/{created['id']}/messages/stream", json={"content": "你好"}, headers=user.headers
     )
     assert foreign.status_code == 409
-    assert foreign.json()["message"] == "Selected chat model is unavailable"
+    assert "启用" in foreign.json()["message"]
 
-    connection = ModelConnection(
-        user_id=user.id,
-        name="unverified-connection",
-        base_url="http://127.0.0.1:9/v1",
-        api_key_ciphertext="ciphertext",
-        api_key_nonce="nonce",
-        status="active",
+    disabled = ModelConfig(
+        user_id=user.id, kind="chat", name="disabled", base_url="http://127.0.0.1:9/v1",
+        model_name="m", api_key_ciphertext="ciphertext", api_key_nonce="nonce",
+        enabled=False, status="verified", context_window_tokens=8000,
     )
-    session.add(connection)
-    await session.flush()
-    unverified = ChatModel(
-        connection_id=connection.id,
-        name="unverified-model",
-        status="unverified",
-        capabilities={"chat": "verified"},
-        context_window_tokens=8000,
-    )
-    session.add(unverified)
+    session.add(disabled)
     await session.commit()
 
     response = await client.post(
-        f"{API}/{created['id']}/messages/stream",
-        json={"content": "你好", "chat_model_id": str(unverified.id)},
-        headers=user.headers,
+        f"{API}/{created['id']}/messages/stream", json={"content": "你好"}, headers=user.headers
     )
     assert response.status_code == 409
+    assert "启用" in response.json()["message"]
 
 
 @pytest.mark.parametrize(
@@ -712,11 +702,11 @@ async def test_stream_rejects_unavailable_models(client, session, user, other_us
 async def test_stream_validates_mode_and_content(client, session, user, payload):
     """ACM 模式的语言约束、非法 mode 与空白内容都在落库前返回 422。"""
     created = await create_conversation(client, user.headers)
-    model = await seed_model(session, user.id)
+    await seed_model(session, user.id)
 
     response = await client.post(
         f"{API}/{created['id']}/messages/stream",
-        json={**payload, "chat_model_id": str(model.id)},
+        json={**payload},
         headers=user.headers,
     )
 
@@ -738,7 +728,7 @@ async def test_stream_starts_queued_run_and_returns_sse(
 
     response = await client.post(
         f"{API}/{created['id']}/messages/stream",
-        json={"content": "请解释二分查找", "chat_model_id": str(model.id)},
+        json={"content": "请解释二分查找"},
         headers=user.headers,
     )
 
@@ -762,19 +752,15 @@ async def test_stream_starts_queued_run_and_returns_sse(
     assert [message.role for message in messages] == ["user", "assistant"]
     assert messages[0].content == "请解释二分查找"
     assert messages[1].status == "generating"
-    assert messages[1].chat_model_id == model.id
-    assert messages[1].model_name_snapshot == model.name
+    assert messages[1].model_name_snapshot == model.model_name
     assert messages[1].id == run.message_id
-
-    conversation = await reload(session, Conversation, cid)
-    assert conversation.selected_chat_model_id == model.id
 
     assert [job[0] for job in runtime.queue.jobs] == ["process_chat_run"]
     assert runtime.queue.jobs[0][1] == (str(run.id),)
 
     again = await client.post(
         f"{API}/{created['id']}/messages/stream",
-        json={"content": "再来一次", "chat_model_id": str(model.id)},
+        json={"content": "再来一次"},
         headers=user.headers,
     )
     assert again.status_code == 409
@@ -968,6 +954,7 @@ async def test_message_citations_returns_owned_sources(client, session, user, ot
                 locator={"page": 1},
                 original_filename_snapshot="a.md",
                 document_title_snapshot="A",
+                document_kind_snapshot="material",
             ),
             Citation(
                 message_id=rows[0].id,
@@ -997,7 +984,7 @@ async def test_message_citations_returns_owned_sources(client, session, user, ot
     assert first["explicitly_cited"] is True
     assert first["citation_marker"] == f"[cite:{chunk_a}]"
     assert first["source_deleted"] is True
-    assert first["source_scope"] == "long_term"
+    assert first["kind"] == "material"
 
     assert (
         await client.get(
@@ -1012,3 +999,63 @@ async def test_message_citations_returns_owned_sources(client, session, user, ot
     )
     assert empty.status_code == 200
     assert empty.json() == []
+
+
+async def test_conversation_sources_aggregate_documents_and_temporary_files(
+    client, session, user, other_user, runtime
+):
+    """会话来源按文档去重：标注是否被引用、是否已删除，并附临时文件。"""
+    conversation = await create_conversation(client, user.headers)
+    cid = UUID(conversation["id"])
+    rows = await seed_messages(session, cid, [("user", "问题"), ("assistant", "回答")])
+    material = Document(user_id=user.id, kind="material", title="资料A", filename="a.md")
+    code = Document(user_id=user.id, kind="code", title="代码B", filename="b.cpp")
+    removed = Document(user_id=user.id, kind="material", title="旧资料", filename="c.md")
+    session.add_all([material, code, removed])
+    await session.flush()
+    removed.deleted_at = datetime.now(UTC)
+    session.add_all([
+        MessageSource(
+            message_id=rows[-1].id, document_id=material.id, kind="material",
+            title_snapshot="资料A", filename_snapshot="a.md", cited=True, best_score=0.5,
+        ),
+        MessageSource(
+            message_id=rows[-1].id, document_id=code.id, kind="code",
+            title_snapshot="代码B", filename_snapshot="b.cpp", cited=False, best_score=0.2,
+        ),
+        MessageSource(
+            message_id=rows[-1].id, document_id=removed.id, kind="material",
+            title_snapshot="旧资料", filename_snapshot="c.md", cited=False, best_score=0.1,
+        ),
+        Citation(
+            message_id=rows[-1].id, document_id_snapshot=material.id, document_title_snapshot="资料A",
+            original_filename_snapshot="a.md", document_kind_snapshot="material",
+            quote="被引用的片段", score=0.5, rank=1,
+        ),
+    ])
+    await session.commit()
+    await runtime.temporary.add(user.id, cid, "题解.md", "临时内容", ".md")
+
+    response = await client.get(f"{API}/{cid}/sources", headers=user.headers)
+    assert response.status_code == 200
+    body = response.json()
+    documents = {item["title"]: item for item in body["documents"]}
+    assert set(documents) == {"资料A", "代码B", "旧资料"}
+    assert documents["资料A"]["cited"] is True
+    assert documents["资料A"]["kind"] == "material"
+    assert documents["资料A"]["hits"] == 1
+    assert documents["资料A"]["quotes"][0]["quote"] == "被引用的片段"
+    assert documents["代码B"]["cited"] is False
+    assert documents["代码B"]["kind"] == "code"
+    assert documents["旧资料"]["deleted"] is True
+    assert body["documents"][0]["title"] == "资料A"  # cited first
+    assert [item["original_filename"] for item in body["temporary_files"]] == ["题解.md"]
+
+    assert (await client.get(f"{API}/{cid}/sources", headers=other_user.headers)).status_code == 404
+
+
+async def test_conversation_sources_returns_empty_for_fresh_conversation(client, user):
+    conversation = await create_conversation(client, user.headers)
+    response = await client.get(f"{API}/{conversation['id']}/sources", headers=user.headers)
+    assert response.status_code == 200
+    assert response.json() == {"documents": [], "temporary_files": []}

@@ -10,7 +10,8 @@ function CodeBlock({ className, children, node: _node, ...props }: HTMLAttribute
   const [copied, setCopied] = useState(false);
   const language = className?.match(/language-([\w+#-]+)/)?.[1] || "text";
   const code = String(children).replace(/\n$/, "");
-  const isBlock = Boolean(className);
+  // A fenced block without a language still arrives with a trailing newline.
+  const isBlock = Boolean(className) || String(children).includes("\n");
 
   if (!isBlock) return <code className="message-inline-code" {...props}>{children}</code>;
 

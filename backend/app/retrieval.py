@@ -1,4 +1,4 @@
-﻿from collections.abc import Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import isawaitable
 from uuid import UUID
@@ -14,6 +14,10 @@ class RankedChunk:
     document_version_id: UUID | None = None
     ordinal: int | None = None
     context_content: str | None = None
+    document_id: UUID | None = None
+    document_title: str | None = None
+    file_name: str | None = None
+    kind: str = "material"
 
     @property
     def prompt_content(self) -> str:

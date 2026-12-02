@@ -33,6 +33,7 @@ test("空运行视图的初值明确：未开始、无答案、无步骤、未�
     snapshotSequence: 0,
     steps: [],
     retrievalStatus: "not_requested",
+    retrieval: null,
     citations: [],
     disconnected: false,
   });
@@ -119,6 +120,25 @@ test("retrieval.completed 默认 ok，也可显式写入 no_hit / failed", () =>
   assert.equal(failed.retrievalStatus, "failed");
 });
 
+test("retrieval.completed 记录两个池的摘要与降级信息", () => {
+  const view = reduceRunFrame(emptyRunView(), "retrieval.completed", {
+    status: "ok",
+    materials: { candidates: 20, kept: 8, documents: 3 },
+    code_pool: { candidates: 12, kept: 2, documents: 1 },
+    reranked: true,
+    fallback: "problem_query",
+    elapsed_ms: 420,
+  });
+  assert.deepEqual(view.retrieval, {
+    status: "ok",
+    materials: { candidates: 20, kept: 8, documents: 3 },
+    code: { candidates: 12, kept: 2, documents: 1 },
+    reranked: true,
+    fallback: "problem_query",
+    elapsed_ms: 420,
+  });
+});
+
 test("citations.validated 整体替换引用列表，空列表会清空", () => {
   const withItems = reduceRunFrame(emptyRunView(), "citations.validated", {
     items: [{ chunk_id: "c1", quote: "证据", score: 0.5 }],
@@ -156,34 +176,24 @@ test("run.completed 只改变状态，保留最终答案", () => {
   assert.equal(view.answer, "答案");
 });
 
-test("运行事件会驱动 agent 步骤面板", () => {
+test("运行事件会驱动 agent 步骤面板（检索 + 模型）", () => {
   let view = snapshot({ status: "running" });
-  view = reduceRunFrame(view, "tool.started", { step_id: "s1", tool: "search_knowledge", sequence: 2 });
+  view = reduceRunFrame(view, "retrieval.started", { step_id: "r1", sequence: 2 });
   assert.equal(view.steps.length, 1);
-  assert.equal(view.steps[0].title, "补充检索知识库");
+  assert.equal(view.steps[0].title, "检索知识库");
   assert.equal(view.steps[0].state, "running");
 
-  view = reduceRunFrame(view, "tool.completed", {
-    step_id: "s1",
-    tool: "search_knowledge",
-    status: "ok",
-    count: 3,
-    sequence: 3,
-  });
-  assert.equal(view.steps[0].title, "补充检索知识库");
+  view = reduceRunFrame(view, "retrieval.completed", { step_id: "r1", status: "ok", count: 3, sequence: 3 });
   assert.equal(view.steps[0].state, "ok");
   assert.equal(view.steps[0].count, 3);
 
+  view = reduceRunFrame(view, "model.started", { step_id: "m1", sequence: 4 });
+  assert.equal(view.steps[1].title, "整理回答");
+  assert.equal(view.steps[1].state, "running");
+
   const settled = reduceRunFrame(view, "run.completed", {});
   assert.equal(settled.steps[0].state, "ok", "已完成的步骤不会被终态改成失败");
-});
-
-test("tool.completed 缺少 tool 字段时会把步骤标题降级为通用文案（实现问题）", () => {
-  let view = snapshot({ status: "running" });
-  view = reduceRunFrame(view, "tool.started", { step_id: "s1", tool: "read_knowledge_context", sequence: 2 });
-  assert.equal(view.steps[0].title, "补充读取相关段落");
-  view = reduceRunFrame(view, "tool.completed", { step_id: "s1", status: "ok", sequence: 3 });
-  assert.equal(view.steps[0].title, "调用知识库工具", "完成事件没带 tool，标题被重算为兜底值");
+  assert.equal(settled.steps[1].state, "failed", "未完成的模型步骤会被终态收尾");
 });
 
 test("updateAssistantMessage 只改写助手消息，用户消息原样保留", () => {

@@ -7,13 +7,15 @@ from sqlalchemy import func, select, update
 from ..chunking import chunk_document
 from ..config import get_settings
 from ..db import session_factory
-from ..models import Document, DocumentChunk, DocumentJob, DocumentVersion, EmbeddingConfig
+from ..models import Document, DocumentChunk, DocumentJob, DocumentVersion
 from ..parsers import parse_document
 from ..providers.embedding import (
     UserEmbeddingProvider,
     processing_error,
 )
+from ..rag.tokenizer import searchable_text
 from ..services.document_lifecycle import lock_document, purge_chunks
+from ..services.model_configs import get_active_model_config
 from ..storage.s3 import S3Storage
 
 logger = logging.getLogger(__name__)
@@ -26,7 +28,7 @@ class JobCancelled(Exception):
 async def _checkpoint(session, document_id, job_id, lease):
     document = await lock_document(session, document_id)
     job = await session.scalar(select(DocumentJob).where(DocumentJob.id == job_id).with_for_update().execution_options(populate_existing=True))
-    if not document or document.scope != "long_term" or document.deleted_at or not job or job.status != "running" or job.locked_by != lease:
+    if not document or document.deleted_at or not job or job.status != "running" or job.locked_by != lease:
         raise JobCancelled()
     job.locked_at = datetime.now(UTC)
     return document, job
@@ -42,7 +44,7 @@ async def cleanup_deleted_document_objects(_ctx=None) -> int:
     """Purge superseded/deleted content with durable, idempotent retries."""
     cleaned = 0
     async with session_factory() as session:
-        ids = (await session.scalars(select(DocumentVersion.id).join(Document, DocumentVersion.document_id == Document.id).where(Document.scope == "long_term", DocumentVersion.cleanup_pending.is_(True)).order_by(DocumentVersion.storage_delete_attempts, DocumentVersion.created_at).limit(100))).all()
+        ids = (await session.scalars(select(DocumentVersion.id).join(Document, DocumentVersion.document_id == Document.id).where(DocumentVersion.cleanup_pending.is_(True)).order_by(DocumentVersion.storage_delete_attempts, DocumentVersion.created_at).limit(100))).all()
     for version_id in ids:
         async with session_factory() as session:
             version = await session.get(DocumentVersion, version_id)
@@ -96,7 +98,7 @@ async def process_document(_ctx, job_id: str) -> dict:
             return {"status": "missing", "job_id": job_id}
         document = await lock_document(session, version.document_id)
         await session.refresh(job, with_for_update=True)
-        if not document or document.scope != "long_term" or document.deleted_at:
+        if not document or document.deleted_at:
             job.status = "cancelled"
             await session.commit()
             return {"status": "cancelled", "job_id": job_id}
@@ -108,12 +110,12 @@ async def process_document(_ctx, job_id: str) -> dict:
         job.error_message, job.error_code = None, None
         job.completed_chunks, job.total_chunks = 0, 0
         supported = version.extension in get_settings().allowed_document_extensions
-        config = await session.scalar(select(EmbeddingConfig).where(EmbeddingConfig.user_id == document.user_id))
-        if supported and (not config or config.status != "verified"):
+        config = await get_active_model_config(session, document.user_id, "embedding")
+        if supported and config is None:
             _stage(version, job, "waiting_embedding")
             job.status, job.locked_at, job.locked_by = "waiting_embedding", None, None
             job.attempts -= 1
-            job.error_message = "原文件已保存，等待配置 Embedding；目前不可检索"
+            job.error_message = "原文件已保存，等待启用 Embedding 模型；目前不可检索"
             await session.commit()
             return {"status": "waiting_embedding", "job_id": job_id}
         _stage(version, job, "parsing")
@@ -134,7 +136,7 @@ async def process_document(_ctx, job_id: str) -> dict:
                 raise ValueError("无法提取可索引文本，请检查文件内容")
             document, job = await _checkpoint(session, document_id, actual_job_id, lease)
             await purge_chunks(session, (DocumentChunk.document_version_id == version_id) & (DocumentChunk.index_job_id == job.id))
-            records = [DocumentChunk(document_version_id=version_id, index_job_id=job.id, ordinal=c.ordinal, content=c.content, content_hash=c.content_hash, token_count=c.token_count, page_start=c.page_start, page_end=c.page_end, line_start=c.line_start, line_end=c.line_end, section_path=c.section_path, char_start=c.char_start, char_end=c.char_end, locator=c.locator) for c in chunks]
+            records = [DocumentChunk(document_version_id=version_id, index_job_id=job.id, ordinal=c.ordinal, content=c.content, content_hash=c.content_hash, token_count=c.token_count, page_start=c.page_start, page_end=c.page_end, line_start=c.line_start, line_end=c.line_end, section_path=c.section_path, char_start=c.char_start, char_end=c.char_end, locator=c.locator, search_vector=func.to_tsvector("simple", searchable_text(document.title, c.section_path, c.content))) for c in chunks]
             session.add_all(records)
             job.total_chunks = len(records)
             if document.current_version_id != version_id:
@@ -157,7 +159,6 @@ async def process_document(_ctx, job_id: str) -> dict:
             count = await session.scalar(select(func.count()).select_from(DocumentChunk).where(DocumentChunk.index_job_id == job.id, DocumentChunk.embedding.is_not(None)))
             if count != len(records):
                 raise ValueError("向量数据不完整，索引未启用")
-            await session.execute(update(DocumentChunk).where(DocumentChunk.index_job_id == job.id).values(search_vector=func.to_tsvector("simple", DocumentChunk.content)))
             version.active_index_job_id = job.id
             version.extracted_text = parsed.text
             version.status, version.indexed_at = "indexed", datetime.now(UTC)

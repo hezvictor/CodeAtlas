@@ -1,0 +1,14 @@
+[
+  {
+    "question": "二分查找的循环不变式应该怎么写",
+    "expected_document_titles": ["二分查找笔记"]
+  },
+  {
+    "question": "Dijkstra 堆优化的时间复杂度是多少",
+    "expected_document_titles": ["最短路算法整理"]
+  },
+  {
+    "question": "线段树的懒标记怎么下传",
+    "expected_document_titles": ["线段树模板与题目"]
+  }
+]

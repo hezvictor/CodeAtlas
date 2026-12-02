@@ -8,7 +8,7 @@
 |---|---|
 | Web | Next.js 15、React 19、TypeScript、自定义 CSS |
 | API | Python 3.11+、FastAPI、Pydantic、SQLAlchemy Async |
-| 数据库 | PostgreSQL 16 + pgvector、Alembic（当前 head `0018`） |
+| 数据库 | PostgreSQL 16 + pgvector、Alembic（当前 head `0020`） |
 | 后台任务 | Arq Worker、Redis |
 | Agent | LangGraph 单图 + PostgreSQL checkpoint（仅控制状态） |
 | 私有临时上下文 | 独立非持久 Redis（`EPHEMERAL_REDIS_URL`） |
@@ -73,7 +73,22 @@ npm install
 npm run dev                          # http://localhost:3000
 ```
 
-模型连接与 Embedding/Reranker 凭证在 Web 页面（`/settings/models`）配置，不写入 `.env`；后端没有任何项目级凭证回退通道。`EMBEDDING_DIMENSIONS` 必须与数据库向量列一致。
+模型配置在 Web 页面（`/settings/models`）完成，不写入 `.env`：聊天、Embedding、Reranker 各自维护独立卡片，每张卡片是一组 Base URL + API Key + 模型名称，同一类型只能启用一张。连接测试只请求 `GET /models`，不调用聊天、向量或重排接口，因此不会产生消息消费。聊天和知识库只读取当前启用的卡片；后端没有任何项目级模型凭证回退通道。`EMBEDDING_DIMENSIONS` 必须与数据库向量列一致（固定 1024）。聊天运行时保留「单次检索 + 单次模型调用」，不做多轮工具补查。
+
+## 知识库与检索
+
+知识库只有两个固定用途，不再支持自建分组，也不保留版本历史：
+
+| 用途 | 读取时机 | 作用 |
+|---|---|---|
+| 资料 `material` | 普通 / ACM 分析 / ACM 解题 | 回答的事实依据；答案里的 `[cite:切片ID]` 只允许引用这里的切片 |
+| 代码 `code` | 仅 ACM 解题 | 选手风格参考（头文件、I/O、宏、注释语言与密度、命名、缩进），只进提示词、不参与引用 |
+
+索引期：解析 → 切块（3200 字符 / 300 重叠）→ CJK bigram 词法索引（`search_vector`，`simple` 分词器本身无法检索中文）→ Embedding → HNSW 向量索引。
+
+查询期：用「用户问题 + 题目标题/标签」构造查询 → 资料池 / 代码池分别做关键词 + 向量混合检索 → RRF 融合 → 资料可选重排 → 邻域扩展 → 每文档最多 3 段 → 预算裁剪。资料池为空或未命中时按「题目查询重试 → 绕过重排 → 明确 no_hit」确定性降级；代码样例的切片 ID 不在引用白名单内，模型引用会被剥离。
+
+会话页右侧展示本会话实际读取过的文档（`message_sources`，含标题/文件名快照，文档删除后仍可显示），以及临时文件与本次回答的引用。知识库页顶部提供「重建全部索引」，用于让存量文档按最新切块与检索文本重新索引。
 
 ## 测试
 
@@ -112,6 +127,17 @@ npm run lint
 npm run typecheck
 npm run build
 ```
+
+### 检索自检（可选）
+
+`backend/scripts/eval_retrieval.py` 用一个小型 golden 集跑真实检索链路，输出 recall@k 与 MRR，便于调整切块/重排参数前后对比：
+
+```bash
+cd backend
+uv run python -m scripts.eval_retrieval --user-id <用户 UUID> --dataset tests/fixtures/retrieval_eval.example.json --kind material
+```
+
+数据集是 JSON 列表（`question` + `expected_document_titles`），需要该用户已启用 Embedding 卡片且库里已有对应文档。
 
 `.github/workflows/ci.yml` 依次执行后端单元、后端集成（含覆盖率门槛）、前端全套检查。
 

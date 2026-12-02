@@ -4,7 +4,7 @@ from uuid import UUID
 
 from sqlalchemy import delete, select, update
 
-from ..models import Citation, Document, DocumentChunk, DocumentJob, DocumentVersion, KnowledgeGroup
+from ..models import Citation, Document, DocumentChunk, DocumentJob, DocumentVersion
 
 ACTIVE_JOB_STATES = ("queued", "running", "waiting_embedding")
 
@@ -14,14 +14,13 @@ async def lock_document(session, document_id: UUID) -> Document | None:
 
 
 async def archive_chunk_citations(session, chunk_filter) -> None:
-    rows = (await session.execute(select(Citation, DocumentChunk, DocumentVersion, Document, KnowledgeGroup).join(DocumentChunk, Citation.chunk_id == DocumentChunk.id).join(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id).join(Document, DocumentVersion.document_id == Document.id).outerjoin(KnowledgeGroup, Document.group_id == KnowledgeGroup.id).where(chunk_filter))).all()
-    for citation, chunk, version, document, group in rows:
+    rows = (await session.execute(select(Citation, DocumentChunk, DocumentVersion, Document).join(DocumentChunk, Citation.chunk_id == DocumentChunk.id).join(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id).join(Document, DocumentVersion.document_id == Document.id).where(chunk_filter))).all()
+    for citation, chunk, version, document in rows:
         citation.chunk_id_snapshot = chunk.id
         citation.document_id_snapshot = document.id
         citation.document_title_snapshot = document.title
         citation.original_filename_snapshot = version.original_filename
-        citation.group_name_snapshot = group.name if group else None
-        citation.source_scope = document.scope
+        citation.document_kind_snapshot = document.kind
     await session.flush()
 
 

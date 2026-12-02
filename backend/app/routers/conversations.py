@@ -18,17 +18,15 @@ from ..chat_runtime.service import (
     subscribe,
 )
 from ..citations import citation_sources
-from ..config import get_settings
 from ..db import get_session
 from ..dependencies import current_user_id
 from ..models import (
-    ChatModel,
     ChatRun,
+    Citation,
     Conversation,
+    Document,
     Message,
-    ModelConnection,
-    RerankerConfig,
-    User,
+    MessageSource,
 )
 from ..schemas import (
     BulkConversationRequest,
@@ -38,6 +36,10 @@ from ..schemas import (
     ConversationUpdate,
     MessagePage,
     RetryRequest,
+    SessionSourcesResponse,
+    SourceDocument,
+    SourceQuote,
+    TemporaryFileSummary,
 )
 from ..security.provider_credentials import decrypt_secret
 from ..services.problem_context import message_context_metadata
@@ -51,42 +53,15 @@ async def conversation(cid: UUID, uid: UUID, session: AsyncSession):
     return item
 
 
-async def resolve_chat_model(session: AsyncSession, conversation: Conversation, user_id: UUID, requested_id: UUID | None):
-    model_id = requested_id or getattr(conversation, "selected_chat_model_id", None)
-    if not model_id:
-        user = await session.get(User, user_id)
-        model_id = getattr(user, "default_chat_model_id", None) if user else None
-    if model_id:
-        row = await session.execute(
-            select(ChatModel, ModelConnection)
-            .join(ModelConnection, ChatModel.connection_id == ModelConnection.id)
-            .where(
-                ChatModel.id == model_id,
-                ModelConnection.user_id == user_id,
-                ModelConnection.status == "active",
-                ChatModel.status == "verified",
-            )
-        )
-        result = row.first() if row is not None else None
-        from .model_connections import model_is_chat_ready
-        if result and model_is_chat_ready(result[0]):
-            return result[0], result[1]
-        if requested_id or getattr(conversation, "selected_chat_model_id", None):
-            raise HTTPException(409, "Selected chat model is unavailable")
-    raise HTTPException(409, "Please configure and verify a chat model before sending")
+async def _resolve_reranker(session: AsyncSession, user_id: UUID):
+    from ..services.model_configs import get_active_model_config
 
-
-async def _resolve_reranker(session: AsyncSession, user_id: UUID, config: RerankerConfig | None):
-    settings = get_settings()
-    if config and getattr(config, "status", None) == "verified":
-        key = decrypt_secret(config.api_key_ciphertext, config.api_key_nonce)
-        base_url, model = config.base_url, config.model_name
-    elif settings.reranker_base_url and settings.reranker_api_key and settings.reranker_model:
-        key, base_url, model = settings.reranker_api_key, settings.reranker_base_url, settings.reranker_model
-    else:
+    config = await get_active_model_config(session, user_id, "reranker")
+    if config is None:
         return None
+    key = decrypt_secret(config.api_key_ciphertext, config.api_key_nonce)
     from ..providers.reranker import RerankerProvider
-    provider = RerankerProvider(base_url, key, model)
+    provider = RerankerProvider(config.base_url, key, config.model_name)
 
     async def rerank(query, chunks):
         rows = await provider.rerank(query, [item.content for item in chunks])
@@ -231,3 +206,52 @@ async def message_citations(cid: UUID, mid: UUID, uid=Depends(current_user_id), 
     await conversation(cid, uid, session)
     rows = await citation_sources(session, mid, cid, uid)
     return [{**row, "file_name": row["original_filename"], "explicitly_cited": True} for row in rows]
+
+
+async def _source_quotes(session: AsyncSession, cid: UUID) -> dict:
+    rows = (await session.execute(
+        select(Citation.document_id_snapshot, Citation.quote, Citation.chunk_id_snapshot, Citation.message_id)
+        .join(Message, Message.id == Citation.message_id)
+        .where(Message.conversation_id == cid, Citation.is_valid.is_(True), Citation.document_id_snapshot.is_not(None))
+        .order_by(Citation.created_at.asc(), Citation.rank)
+    )).all()
+    grouped: dict = {}
+    for document_id, quote, chunk_id, message_id in rows:
+        bucket = grouped.setdefault(document_id, [])
+        if len(bucket) >= 3 or any(item.quote == quote for item in bucket):
+            continue
+        bucket.append(SourceQuote(chunk_id=chunk_id, message_id=message_id, quote=quote))
+    return grouped
+
+
+@router.get("/{cid}/sources", response_model=SessionSourcesResponse)
+async def conversation_sources(cid: UUID, request: Request, uid=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
+    """Documents this conversation actually read, plus its temporary files."""
+    await conversation(cid, uid, session)
+    rows = (await session.execute(
+        select(
+            MessageSource.document_id, MessageSource.kind, MessageSource.title_snapshot,
+            MessageSource.filename_snapshot, func.bool_or(MessageSource.cited),
+            func.count(func.distinct(MessageSource.message_id)), func.max(MessageSource.created_at),
+        )
+        .join(Message, Message.id == MessageSource.message_id)
+        .where(Message.conversation_id == cid)
+        .group_by(MessageSource.document_id, MessageSource.kind, MessageSource.title_snapshot, MessageSource.filename_snapshot)
+    )).all()
+    document_ids = [row[0] for row in rows]
+    alive = set()
+    if document_ids:
+        alive = set((await session.scalars(select(Document.id).where(Document.id.in_(document_ids), Document.deleted_at.is_(None)))).all())
+    quotes = await _source_quotes(session, cid)
+    documents = [
+        SourceDocument(
+            document_id=document_id, kind=kind, title=title or filename or "知识库文档", filename=filename,
+            cited=bool(cited), hits=int(hits), last_used_at=last_used, deleted=document_id not in alive,
+            quotes=quotes.get(document_id, []),
+        )
+        for document_id, kind, title, filename, cited, hits, last_used in rows
+    ]
+    documents.sort(key=lambda item: (not item.cited, -item.last_used_at.timestamp()))
+    store = resources(request).temporary
+    temporary = [TemporaryFileSummary(**store.public(item)) for item in await store.files(uid, cid)]
+    return SessionSourcesResponse(documents=documents, temporary_files=temporary)

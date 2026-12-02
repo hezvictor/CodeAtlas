@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from app import queue as queue_module
-from app.models import Document, DocumentJob, DocumentVersion, User
+from app.models import Document, DocumentJob, DocumentVersion, ModelConfig, User
 from app.worker import WorkerSettings
 
 pytestmark = pytest.mark.integration
@@ -21,7 +21,7 @@ class TestWorkerSettings:
     def test_cron_covers_dispatch_cleanup_and_recovery(self):
         tasks = {job.name.removeprefix("cron:") for job in WorkerSettings.cron_jobs}
         assert {"dispatch_chat_runs", "cleanup_chat_runs", "dispatch_pending_document_jobs",
-                "recover_stale_document_jobs", "cleanup_deleted_document_objects",
+                "resume_waiting_embedding_jobs", "recover_stale_document_jobs", "cleanup_deleted_document_objects",
                 "cleanup_refresh_tokens"} <= tasks
 
     def test_bounded_concurrency_and_timeouts(self):
@@ -36,7 +36,7 @@ async def _make_job(session, *, status="queued", available_at=None, last_dispatc
     session.add(user)
     await session.flush()
 
-    document = Document(user_id=user.id, title="doc", filename="a.md", scope="long_term")
+    document = Document(user_id=user.id, title="doc", filename="a.md", kind="material")
     session.add(document)
     await session.flush()
 
@@ -63,6 +63,34 @@ async def _make_job(session, *, status="queued", available_at=None, last_dispatc
     session.add(job)
     await session.commit()
     return job
+
+
+class TestResumeWaitingEmbedding:
+    async def test_requeues_waiting_jobs_only_after_embedding_card_is_enabled(self, session, monkeypatch):
+        job = await _make_job(session, status="waiting_embedding")
+        version = await session.get(DocumentVersion, job.document_version_id)
+        document = await session.get(Document, version.document_id)
+        dispatched: list[str] = []
+
+        async def fake_dispatch(job_id: str) -> None:
+            dispatched.append(job_id)
+
+        monkeypatch.setattr(queue_module, "dispatch_document_job", fake_dispatch)
+        assert await queue_module.resume_waiting_embedding_jobs() == 0
+
+        session.add(ModelConfig(
+            user_id=document.user_id, kind="embedding", name="embedding",
+            base_url="https://api.example.com/v1", model_name="text-embedding-v3",
+            api_key_ciphertext="ciphertext", api_key_nonce="nonce", enabled=True, status="verified",
+        ))
+        await session.commit()
+
+        assert await queue_module.resume_waiting_embedding_jobs() == 1
+        await session.refresh(job)
+        await session.refresh(version)
+        assert job.status == "queued"
+        assert version.status == "queued"
+        assert dispatched == [str(job.id)]
 
 
 class TestDispatchPendingJobs:

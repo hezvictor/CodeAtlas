@@ -4,18 +4,12 @@ import time
 
 import httpx
 from botocore.exceptions import BotoCoreError, ClientError
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
-from ..models import EmbeddingConfig
+from ..services.model_configs import get_active_model_config
 
 logger = logging.getLogger(__name__)
-
-# Embedding 固定使用百炼兼容接口与 1024 维模型；凭证只能由用户在页面上提供，
-# 不存在"项目默认"环境变量回退通道。
-EMBEDDING_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-EMBEDDING_MODEL = "text-embedding-v3"
 
 
 def embedding_batch_limit(model: str, configured: int) -> int:
@@ -136,23 +130,27 @@ class UserEmbeddingProvider(EmbeddingProvider):
         self.session = session
         self.user_id = user_id
 
-    async def _credentials(self) -> tuple[str, str]:
-        """Resolve the user's own embedding credential; there is no project-level fallback."""
-        config = await self.session.scalar(select(EmbeddingConfig).where(EmbeddingConfig.user_id == self.user_id))
-        if config is None:
+    async def _credentials(self) -> tuple[str, str, str]:
+        """Resolve the enabled embedding card; there is no project-level fallback."""
+        config = await get_active_model_config(self.session, self.user_id, "embedding")
+        if config is None or config.status == "failed":
             raise RuntimeError("embedding provider is not configured")
         from ..security.provider_credentials import decrypt_secret
 
-        return decrypt_secret(config.api_key_ciphertext, config.api_key_nonce), config.model_name or EMBEDDING_MODEL
+        return (
+            decrypt_secret(config.api_key_ciphertext, config.api_key_nonce),
+            config.model_name,
+            config.base_url,
+        )
 
     async def embed_query(self, text: str) -> list[float]:
-        # Chat/tool retry budgets are owned by the runtime, never nested here.
+        # Chat retry budgets are owned by the runtime, never nested here.
         settings = get_settings().model_copy(update={"embedding_max_retries": 0})
-        api_key, model = await self._credentials()
+        api_key, model, base_url = await self._credentials()
         return (await self._embed_batches([text], api_key=api_key, model=model,
-                                         base_url=EMBEDDING_BASE_URL, settings=settings))[0]
+                                         base_url=base_url, settings=settings))[0]
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        api_key, model = await self._credentials()
+        api_key, model, base_url = await self._credentials()
         return await self._embed_batches(texts, api_key=api_key, model=model,
-                                        base_url=EMBEDDING_BASE_URL, settings=get_settings())
+                                        base_url=base_url, settings=get_settings())

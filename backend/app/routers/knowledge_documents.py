@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import PurePath
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,10 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import DOCUMENT_MIME_TYPES, get_settings
 from ..db import get_session
 from ..dependencies import current_user_id
-from ..models import Document, DocumentJob, DocumentVersion, KnowledgeGroup
+from ..models import KNOWLEDGE_KINDS, Document, DocumentJob, DocumentVersion
 from ..queue import dispatch_document_job
 from ..schemas import (
     DocumentJobResponse,
+    DocumentKindUpdate,
     DocumentPreviewResponse,
     DocumentResponse,
     DocumentVersionResponse,
@@ -26,6 +27,16 @@ from ..storage.s3 import S3Storage, object_key_for
 
 router = APIRouter(prefix="/knowledge/documents", tags=["knowledge"])
 logger = logging.getLogger(__name__)
+
+_FORMAT_DESCRIPTION = "支持 Markdown、DOCX、TXT、C/C++、Java、Python、HTML 文件"
+KIND_PATTERN = "^(material|code)$"
+
+
+def validate_kind(value: str | None) -> str:
+    kind = (value or "material").strip().lower()
+    if kind not in KNOWLEDGE_KINDS:
+        raise HTTPException(422, {"code": "UNKNOWN_KNOWLEDGE_KIND", "message": "知识库只接受「资料」或「代码」两类文件"})
+    return kind
 
 
 async def _discard_uncommitted_upload(session: AsyncSession, storage: S3Storage, key: str, version_id: uuid.UUID) -> None:
@@ -43,8 +54,6 @@ async def _discard_uncommitted_upload(session: AsyncSession, storage: S3Storage,
         await storage.delete(key)
     except Exception:
         logger.exception("uncommitted upload cleanup failed", extra={"version_id": str(version_id)})
-
-_FORMAT_DESCRIPTION = "支持 Markdown、DOCX、TXT、C/C++、Java、Python、HTML 文件"
 
 
 def upload_policy() -> dict:
@@ -64,7 +73,7 @@ def _upload_error(status_code: int, code: str, message: str, english: str) -> HT
 
 
 async def owned_document(document_id: uuid.UUID, user_id: uuid.UUID, session: AsyncSession) -> Document:
-    item = await session.scalar(select(Document).where(Document.id == document_id, Document.user_id == user_id, Document.scope == "long_term", Document.deleted_at.is_(None)))
+    item = await session.scalar(select(Document).where(Document.id == document_id, Document.user_id == user_id, Document.deleted_at.is_(None)))
     if not item:
         raise HTTPException(404, "Document not found")
     return item
@@ -74,15 +83,11 @@ async def latest_version(document: Document, session: AsyncSession) -> DocumentV
     return await session.scalar(select(DocumentVersion).where(DocumentVersion.document_id == document.id).order_by(DocumentVersion.version_no.desc()).limit(1))
 
 
-async def _lock_document_for_version(document: Document, session: AsyncSession) -> Document:
-    """Serialize version allocation for a document across concurrent uploads."""
+async def _lock_document(document: Document, session: AsyncSession) -> Document:
+    """Serialize ingestion mutations for one document across concurrent requests."""
     locked = await session.scalar(
         select(Document)
-        .where(
-            Document.id == document.id,
-            Document.user_id == document.user_id,
-            Document.deleted_at.is_(None),
-        )
+        .where(Document.id == document.id, Document.user_id == document.user_id, Document.deleted_at.is_(None))
         .with_for_update()
         .execution_options(populate_existing=True)
     )
@@ -93,7 +98,7 @@ async def _lock_document_for_version(document: Document, session: AsyncSession) 
 
 def document_response(document: Document, version: DocumentVersion | None, active=None, operation=None) -> DocumentResponse:
     return DocumentResponse(
-        id=document.id, user_id=document.user_id, group_id=document.group_id, scope=document.scope, title=document.title,
+        id=document.id, user_id=document.user_id, kind=document.kind, title=document.title,
         created_at=document.created_at, updated_at=document.updated_at,
         latest_version=DocumentVersionResponse.model_validate(version) if version else None,
         active_version=DocumentVersionResponse.model_validate(active) if active else None,
@@ -125,7 +130,7 @@ async def response_for(session, document):
 class PreflightRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    group_id: uuid.UUID | None = None
+    kind: str = Field(default="material", pattern=KIND_PATTERN)
 
 
 class JobAcknowledgement(BaseModel):
@@ -134,14 +139,13 @@ class JobAcknowledgement(BaseModel):
 
 @router.post("/preflight")
 async def preflight(payload: PreflightRequest, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
-    if payload.group_id and not await session.scalar(select(KnowledgeGroup.id).where(KnowledgeGroup.id == payload.group_id, KnowledgeGroup.user_id == user_id)):
-        raise HTTPException(404, "分组不存在")
-    return {"conflicts": await conflict_candidates(session, user_id, payload.group_id, payload.filename, payload.sha256)}
+    kind = validate_kind(payload.kind)
+    return {"conflicts": await conflict_candidates(session, user_id, kind, payload.filename, payload.sha256)}
 
 
 @router.get("/summary")
 async def knowledge_summary(user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
-    items = await list_documents(user_id=user_id, session=session)
+    items = await list_documents(kind=None, user_id=user_id, session=session)
     result = {"processing": 0, "waiting": 0, "failed": 0, "completed": 0, "ready": 0, "completed_job_ids": []}
     for item in items:
         if item.deleted_at:
@@ -172,7 +176,7 @@ async def knowledge_summary(user_id=Depends(current_user_id), session: AsyncSess
 
 @router.post("/acknowledge", status_code=204)
 async def acknowledge_jobs(payload: JobAcknowledgement, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
-    owned_versions = select(DocumentVersion.id).join(Document, DocumentVersion.document_id == Document.id).where(Document.user_id == user_id, Document.scope == "long_term")
+    owned_versions = select(DocumentVersion.id).join(Document, DocumentVersion.document_id == Document.id).where(Document.user_id == user_id)
     await session.execute(update(DocumentJob).where(DocumentJob.id.in_(payload.job_ids), DocumentJob.document_version_id.in_(owned_versions), DocumentJob.status == "completed").values(acknowledged_at=datetime.now(UTC)))
     await session.commit()
 
@@ -210,25 +214,25 @@ async def get_upload_policy():
 
 
 @router.get("", response_model=list[DocumentResponse])
-async def list_documents(group_id: uuid.UUID | None = None, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
-    query = select(Document).where(Document.user_id == user_id, Document.scope == "long_term", or_(Document.deleted_at.is_(None), Document.cleanup_status != "completed")).order_by(Document.updated_at.desc())
-    if group_id:
-        query = query.where(Document.group_id == group_id)
+async def list_documents(
+    kind: str | None = Query(default=None, pattern=KIND_PATTERN),
+    user_id=Depends(current_user_id),
+    session: AsyncSession = Depends(get_session),
+):
+    query = select(Document).where(Document.user_id == user_id, or_(Document.deleted_at.is_(None), Document.cleanup_status != "completed")).order_by(Document.updated_at.desc())
+    if kind:
+        query = query.where(Document.kind == kind)
     documents = (await session.scalars(query)).all()
     return await responses(session, documents)
 
 
 @router.post("", response_model=DocumentResponse, status_code=202)
 async def upload_document(
-    group_id: uuid.UUID | None = Form(None), title: str | None = Form(None), file: UploadFile = File(...),
-    conflict_action: str | None = Form(None), target_document_id: uuid.UUID | None = Form(None), upload_token: uuid.UUID | None = Form(None),
+    kind: str = Form("material"), title: str | None = Form(None), file: UploadFile = File(...),
+    upload_token: uuid.UUID | None = Form(None),
     user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session),
 ):
-    group = None
-    if group_id:
-        group = await session.scalar(select(KnowledgeGroup).where(KnowledgeGroup.id == group_id, KnowledgeGroup.user_id == user_id))
-        if not group:
-            raise HTTPException(404, "Knowledge group not found")
+    kind = validate_kind(kind)
     if upload_token:
         previous = await session.scalar(select(DocumentVersion).where(DocumentVersion.upload_token == upload_token))
         if previous:
@@ -237,37 +241,34 @@ async def upload_document(
     filename = PurePath((file.filename or "document").replace("\\", "/")).name
     data = await read_limited_upload(file)
     extension, mime_type = _validate_upload(filename, file.content_type, data)
-    # Serialize conflict decisions within one user's destination group.
-    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": f"{user_id}:{group_id}"})
+    # Serialize conflict decisions within one user's destination bucket.
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": f"{user_id}:{kind}"})
     if upload_token:
         previous = await session.scalar(select(DocumentVersion).where(DocumentVersion.upload_token == upload_token))
         if previous:
             return await response_for(session, await owned_document(previous.document_id, user_id, session))
     digest = hashlib.sha256(data).hexdigest()
-    conflicts = await conflict_candidates(session, user_id, group_id, filename, digest)
-    if conflicts and conflict_action != "independent":
-        target = next((c for c in conflicts if c["document_id"] == target_document_id), conflicts[0] if len(conflicts) == 1 and not target_document_id else None)
-        if target and target["same_content"] and conflict_action != "new_version":
-            return await response_for(session, await owned_document(target["document_id"], user_id, session))
-        if conflict_action != "new_version" or not target:
-            raise HTTPException(409, {"code": "NAME_CONFLICT", "message": "同分组存在同名文件，请选择新版本或独立文档", "conflicts": [{**c, "document_id": str(c["document_id"])} for c in conflicts]})
-        document = await owned_document(target["document_id"], user_id, session)
-        await _upload_version(document, file, title, session, data=data, upload_token=upload_token)
-        return await response_for(session, document)
-    if conflicts and conflict_action == "independent":
+    conflicts = await conflict_candidates(session, user_id, kind, filename, digest)
+    # Same name and same content: idempotent upload, reuse the stored document.
+    identical = next((candidate for candidate in conflicts if candidate["same_content"]), None)
+    if identical:
+        return await response_for(session, await owned_document(identical["document_id"], user_id, session))
+    if conflicts:
+        # Same name, different content: keep the first document untouched and
+        # store this one under a timestamped filename. No blocking dialog.
         now = datetime.now(timezone(timedelta(hours=8)))
         renamed = timestamp_filename(filename, now)
         sequence = 1
-        while await conflict_candidates(session, user_id, group_id, renamed, digest):
+        while await conflict_candidates(session, user_id, kind, renamed, digest):
             sequence += 1
             renamed = timestamp_filename(filename, now, sequence)
         filename = renamed
-    document = Document(user_id=user_id, group_id=group_id, scope="long_term", filename=filename, title=(title or PurePath(filename).stem).strip()[:200] or "Untitled document")
+    document = Document(user_id=user_id, kind=kind, filename=filename, title=(title or PurePath(filename).stem).strip()[:200] or "Untitled document")
     session.add(document)
     await session.flush()
     max_version = await session.scalar(select(func.max(DocumentVersion.version_no)).where(DocumentVersion.document_id == document.id)) or 0
     version_no = int(max_version) + 1
-    key = object_key_for(str(user_id), str(group_id) if group_id else None, str(document.id), version_no, filename)
+    key = object_key_for(str(user_id), kind, str(document.id), version_no, filename)
     version = DocumentVersion(
         document_id=document.id, version_no=version_no, original_filename=filename,
         mime_type=mime_type, extension=extension, size_bytes=len(data),
@@ -292,68 +293,39 @@ async def upload_document(
     return await response_for(session, document)
 
 
-async def _upload_version(document: Document, file: UploadFile, title: str | None, session: AsyncSession, *, data=None, upload_token=None) -> DocumentVersion:
-    document = await _lock_document_for_version(document, session)
-    if upload_token:
-        previous = await session.scalar(select(DocumentVersion).where(DocumentVersion.upload_token == upload_token, DocumentVersion.document_id == document.id))
-        if previous:
-            return previous
-    active = await session.scalar(select(DocumentJob.id).join(DocumentVersion, DocumentJob.document_version_id == DocumentVersion.id).where(DocumentVersion.document_id == document.id, DocumentJob.status.in_(ACTIVE_JOB_STATES)))
-    if active:
-        raise HTTPException(409, "此文档仍有处理任务，请等待完成或删除文档")
-    filename = PurePath((file.filename or "document").replace("\\", "/")).name
-    data = data if data is not None else await read_limited_upload(file)
-    extension, mime_type = _validate_upload(filename, file.content_type, data)
-    max_version = await session.scalar(
-        select(func.max(DocumentVersion.version_no)).where(DocumentVersion.document_id == document.id)
-    ) or 0
-    version_no = int(max_version) + 1
-    key = object_key_for(str(document.user_id), str(document.group_id) if document.group_id else None, str(document.id), version_no, filename)
-    version = DocumentVersion(
-        document_id=document.id, version_no=version_no, original_filename=filename,
-        mime_type=mime_type, extension=extension, size_bytes=len(data),
-        sha256=hashlib.sha256(data).hexdigest(), object_key=key, status="queued", upload_token=upload_token,
-    )
-    session.add(version)
-    await session.flush()
-    job = DocumentJob(document_version_id=version.id, stage="parsing", status="queued", attempts=0)
-    session.add(job)
-    document.filename = filename
-    storage = S3Storage()
-    if title and title.strip():
-        document.title = title.strip()[:200]
-    try:
-        await storage.put_bytes(key, data, mime_type)
-        await session.commit()
-    except Exception:
-        await _discard_uncommitted_upload(session, storage, key, version.id)
-        raise
-    try:
-        await dispatch_document_job(str(job.id))
-    except Exception:
-        logger.exception("document version job dispatch failed", extra={"job_id": str(job.id)})
-    return version
+@router.post("/reindex-all", status_code=202)
+async def reindex_all_documents(user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
+    """Re-run ingestion for every stored document.
 
-
-@router.post("/{document_id}/versions", response_model=DocumentVersionResponse, status_code=202)
-async def upload_document_version(
-    document_id: uuid.UUID, file: UploadFile = File(...), title: str | None = Form(None),
-    upload_token: uuid.UUID | None = Form(None),
-    user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session),
-):
-    document = await owned_document(document_id, user_id, session)
-    return await _upload_version(document, file, title, session, upload_token=upload_token)
-
-
-@router.get("/{document_id}/versions", response_model=list[DocumentVersionResponse])
-async def list_document_versions(document_id: uuid.UUID, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
-    document = await owned_document(document_id, user_id, session)
-    return (await session.scalars(select(DocumentVersion).where(DocumentVersion.document_id == document.id).order_by(DocumentVersion.version_no.desc()))).all()
+    Used after the retrieval pipeline changes (contextual chunk headers, lexical
+    tokenisation) so existing documents pick up the new index.
+    """
+    documents = (await session.scalars(
+        select(Document).where(Document.user_id == user_id, Document.deleted_at.is_(None)).order_by(Document.updated_at.desc())
+    )).all()
+    queued = 0
+    for document in documents:
+        try:
+            await _reset_latest(document.id, user_id, session, use_current=True)
+            queued += 1
+        except HTTPException:
+            await session.rollback()
+            continue
+    return {"queued": queued}
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)
 async def get_document(document_id: uuid.UUID, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
     document = await owned_document(document_id, user_id, session)
+    return await response_for(session, document)
+
+
+@router.patch("/{document_id}", response_model=DocumentResponse)
+async def move_document(document_id: uuid.UUID, payload: DocumentKindUpdate, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
+    document = await owned_document(document_id, user_id, session)
+    document.kind = validate_kind(payload.kind)
+    await session.commit()
+    await session.refresh(document)
     return await response_for(session, document)
 
 
@@ -375,17 +347,6 @@ async def preview_document(document_id: uuid.UUID, user_id=Depends(current_user_
     return DocumentPreviewResponse(document=await response_for(session, document), version=version, text=version.extracted_text or "")
 
 
-@router.get("/{document_id}/download")
-async def download_document(document_id: uuid.UUID, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
-    document = await owned_document(document_id, user_id, session)
-    version = await session.get(DocumentVersion, document.current_version_id) if document.current_version_id else await latest_version(document, session)
-    if not version:
-        raise HTTPException(404, "Document version not found")
-    if version.storage_deleted_at:
-        raise HTTPException(410, "原文件已清理，无法下载")
-    return {"url": await S3Storage().presigned_get(version.object_key, filename=version.original_filename), "expires_in": 300}
-
-
 @router.delete("/{document_id}", status_code=204)
 async def delete_document(document_id: uuid.UUID, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
     document = await owned_document(document_id, user_id, session)
@@ -394,7 +355,7 @@ async def delete_document(document_id: uuid.UUID, user_id=Depends(current_user_i
 
 async def _reset_latest(document_id: uuid.UUID, user_id: uuid.UUID, session: AsyncSession, *, use_current=False) -> DocumentVersion:
     document = await owned_document(document_id, user_id, session)
-    document = await _lock_document_for_version(document, session)
+    document = await _lock_document(document, session)
     version = await session.get(DocumentVersion, document.current_version_id) if use_current and document.current_version_id else await latest_version(document, session)
     if not version:
         raise HTTPException(404, "Document version not found")
@@ -424,8 +385,3 @@ async def _reset_latest(document_id: uuid.UUID, user_id: uuid.UUID, session: Asy
 @router.post("/{document_id}/retry", response_model=DocumentVersionResponse, status_code=202)
 async def retry_document(document_id: uuid.UUID, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
     return await _reset_latest(document_id, user_id, session)
-
-
-@router.post("/{document_id}/reindex", response_model=DocumentVersionResponse, status_code=202)
-async def reindex_document(document_id: uuid.UUID, user_id=Depends(current_user_id), session: AsyncSession = Depends(get_session)):
-    return await _reset_latest(document_id, user_id, session, use_current=True)

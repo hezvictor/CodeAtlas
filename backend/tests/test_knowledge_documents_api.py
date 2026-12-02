@@ -1,7 +1,8 @@
 ﻿"""知识库文档 API 集成测试。
 
-覆盖上传校验与去重、版本管理、预览/下载、删除清理、任务重试/重建索引、
-汇总与确认，以及用户隔离。所有用例依赖隔离测试库与 MinIO。
+覆盖两桶（资料/代码）上传校验与去重、同名冲突自动改名、预览、移动、
+删除清理、失败重试、全量重建、汇总与确认，以及用户隔离。
+所有用例依赖隔离测试库与 MinIO。
 """
 
 import hashlib
@@ -9,7 +10,6 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import PurePath
 
-import httpx
 import pytest
 from sqlalchemy import func, select, text
 
@@ -21,7 +21,6 @@ from app.storage.s3 import S3Storage
 pytestmark = pytest.mark.integration
 
 BASE = "/api/v1/knowledge/documents"
-GROUPS = "/api/v1/knowledge/groups"
 
 
 def _mime_for(filename: str) -> str:
@@ -41,16 +40,6 @@ def _expire(session) -> None:
     session.expire_all()
 
 
-async def _create_group(client, user, name: str | None = None) -> dict:
-    response = await client.post(
-        GROUPS,
-        headers=user.headers,
-        json={"name": name or f"分组-{uuid.uuid4().hex[:8]}"},
-    )
-    assert response.status_code == 201, response.text
-    return response.json()
-
-
 async def _upload(
     client,
     user,
@@ -58,23 +47,15 @@ async def _upload(
     filename: str | None = None,
     content: bytes | None = None,
     content_type: str | None = None,
-    group_id: str | None = None,
+    kind: str = "material",
     title: str | None = None,
-    conflict_action: str | None = None,
-    target_document_id: str | None = None,
     upload_token: str | None = None,
 ):
     filename = filename or _random_name()
     content = content if content is not None else _random_bytes()
-    data: dict[str, str] = {}
-    if group_id is not None:
-        data["group_id"] = str(group_id)
+    data: dict[str, str] = {"kind": kind}
     if title is not None:
         data["title"] = title
-    if conflict_action is not None:
-        data["conflict_action"] = conflict_action
-    if target_document_id is not None:
-        data["target_document_id"] = str(target_document_id)
     if upload_token is not None:
         data["upload_token"] = str(upload_token)
     return await client.post(
@@ -193,7 +174,7 @@ async def test_upload_accepts_supported_formats(client, user, suffix, content, c
 
     assert response.status_code == 202, response.text
     body = response.json()
-    assert body["scope"] == "long_term"
+    assert body["kind"] == "material"
     assert body["title"] == PurePath(filename).stem
     assert body["active_version"] is None
     assert body["cleanup_status"] is None
@@ -218,10 +199,11 @@ async def test_upload_creates_queued_version_and_job(client, user, session, monk
     monkeypatch.setattr(knowledge_documents, "dispatch_document_job", fake_dispatch)
 
     content = _random_bytes("派发测试")
-    response = await _upload(client, user, title="  自定义标题  ", content=content)
+    response = await _upload(client, user, title="  自定义标题  ", content=content, kind="code")
     assert response.status_code == 202, response.text
     body = response.json()
 
+    assert body["kind"] == "code"
     assert body["title"] == "自定义标题"
     assert body["operation"]["status"] == "queued"
     assert body["operation"]["stage"] == "parsing"
@@ -234,9 +216,18 @@ async def test_upload_creates_queued_version_and_job(client, user, session, monk
     assert jobs[0].id == uuid.UUID(dispatched[0])
     assert jobs[0].status == "queued"
     assert jobs[0].attempts == 0
+    assert "/kinds/code/" in versions[0].object_key
 
     stored = await S3Storage().get_bytes(versions[0].object_key)
     assert stored == content
+
+
+async def test_upload_rejects_unknown_kind(client, user, session):
+    """只接受 material/code 两种用途；未知 kind 返回 422 且不落库。"""
+    response = await _upload(client, user, kind="notes")
+    assert response.status_code == 422
+    _expire(session)
+    assert (await session.scalar(select(Document.id).where(Document.user_id == user.id))) is None
 
 
 async def test_upload_rejects_unsupported_extension(client, user, session):
@@ -285,15 +276,14 @@ async def test_upload_rejects_mime_or_header_mismatch(
     assert response.json()["code"] == code
 
 
-async def test_upload_deduplicates_identical_content_in_group(client, user, session):
-    """同分组内文件名与内容都相同的重复上传返回已有文档，不会产生新版本/任务。"""
-    group = await _create_group(client, user)
+async def test_upload_deduplicates_identical_content_in_same_kind(client, user, session):
+    """同一桶内文件名与内容都相同的重复上传返回已有文档，不会产生新版本/任务。"""
     filename = _random_name()
     content = _random_bytes("去重")
 
-    first = await _upload(client, user, filename=filename, content=content, group_id=group["id"])
+    first = await _upload(client, user, filename=filename, content=content)
     assert first.status_code == 202
-    second = await _upload(client, user, filename=filename, content=content, group_id=group["id"])
+    second = await _upload(client, user, filename=filename, content=content)
     assert second.status_code == 202
     assert second.json()["id"] == first.json()["id"]
 
@@ -303,16 +293,28 @@ async def test_upload_deduplicates_identical_content_in_group(client, user, sess
     assert len(jobs) == 1
 
 
+async def test_same_file_in_other_kind_is_independent_document(client, user, session):
+    """去重只在同一个桶内生效：同一份文件可以同时属于资料与代码。"""
+    filename = _random_name()
+    content = _random_bytes("双桶")
+
+    material = await _upload(client, user, filename=filename, content=content, kind="material")
+    code = await _upload(client, user, filename=filename, content=content, kind="code")
+    assert material.status_code == 202 and code.status_code == 202
+    assert material.json()["id"] != code.json()["id"]
+
+    _expire(session)
+    count = await session.scalar(
+        select(func.count()).select_from(Document).where(Document.user_id == user.id)
+    )
+    assert count == 2
+
+
 async def test_upload_same_content_different_filename_is_not_deduplicated(client, user, session):
-    """去重按"文件名 + 内容"匹配：同内容但文件名不同仍会创建独立文档。"""
-    group = await _create_group(client, user)
+    """去重按「文件名 + 内容」匹配：同内容但文件名不同仍会创建独立文档。"""
     content = _random_bytes("同内容")
-    first = await _upload(
-        client, user, filename=_random_name(), content=content, group_id=group["id"]
-    )
-    second = await _upload(
-        client, user, filename=_random_name(), content=content, group_id=group["id"]
-    )
+    first = await _upload(client, user, filename=_random_name(), content=content)
+    second = await _upload(client, user, filename=_random_name(), content=content)
     assert first.status_code == 202 and second.status_code == 202
     assert second.json()["id"] != first.json()["id"]
 
@@ -323,147 +325,22 @@ async def test_upload_same_content_different_filename_is_not_deduplicated(client
     assert count == 2
 
 
-async def test_upload_name_conflict_requires_explicit_action(client, user, session):
-    """同名不同内容先 409 并给出候选；首个任务处理中时追加版本同样被 409 拒绝。"""
-    group = await _create_group(client, user)
+async def test_upload_same_name_new_content_is_stored_with_timestamp(client, user, session):
+    """同名不同内容不再弹窗：自动加时间戳存为独立文档，原文档保持不变。"""
     filename = _random_name()
-    first = await _upload(
-        client, user, filename=filename, content=_random_bytes("v1"), group_id=group["id"]
-    )
-    assert first.status_code == 202
-    document_id = first.json()["id"]
-
-    conflict = await _upload(
-        client, user, filename=filename, content=_random_bytes("v2"), group_id=group["id"]
-    )
-    assert conflict.status_code == 409
-    body = conflict.json()
-    assert body["code"] == "NAME_CONFLICT"
-    candidates = body["details"]["conflicts"]
-    assert [candidate["document_id"] for candidate in candidates] == [document_id]
-    assert candidates[0]["same_content"] is False
-
-    blocked = await _upload(
-        client,
-        user,
-        filename=filename,
-        content=_random_bytes("v2"),
-        group_id=group["id"],
-        conflict_action="new_version",
-        target_document_id=document_id,
-    )
-    assert blocked.status_code == 409
-    assert (await _get_version_rows(session, document_id))[0].version_no == 1
-
-
-async def test_upload_new_version_conflict_appends_version(client, user, session):
-    """同名冲突显式 new_version 时在原文档上追加第 2 个版本（不传新标题）。"""
-    group = await _create_group(client, user)
-    filename = _random_name()
-    first = await _upload(
-        client, user, filename=filename, content=_random_bytes("base"), group_id=group["id"]
-    )
-    assert first.status_code == 202
-    document_id = first.json()["id"]
-    await _set_state(
-        session, document_id, job_status="completed", version_status="indexed", current=True
-    )
-
-    response = await _upload(
-        client,
-        user,
-        filename=filename,
-        content=_random_bytes("next"),
-        group_id=group["id"],
-        conflict_action="new_version",
-        target_document_id=document_id,
-    )
-    assert response.status_code == 202, response.text
-    assert response.json()["id"] == document_id
-    assert response.json()["latest_version"]["version_no"] == 2
-
-    versions = await _get_version_rows(session, document_id)
-    assert [version.version_no for version in versions] == [2, 1]
-
-
-async def test_upload_new_version_conflict_with_title_currently_returns_500(
-    client, user, session
-):
-    """锁定已知实现缺陷：new_version 分支带新标题时提交成功但响应序列化失败（500）。
-
-    期望行为应是返回 202 并在原文档上追加第 2 个版本；当前实现里带标题会触发
-    document 的 UPDATE，``_upload_version`` 提交后 ``document.updated_at`` 因
-    onupdate 被过期，``response_for`` 在异步会话中惰性加载该属性触发
-    MissingGreenlet，接口返回 500。若实现修复，本用例应改为断言 202。
-    这里同时验证版本提交已真实落库。
-    """
-    group = await _create_group(client, user)
-    filename = _random_name()
-    first = await _upload(
-        client, user, filename=filename, content=_random_bytes("base"), group_id=group["id"]
-    )
-    assert first.status_code == 202
-    document_id = first.json()["id"]
-    await _set_state(
-        session, document_id, job_status="completed", version_status="indexed", current=True
-    )
-
-    from app.main import app as fastapi_app
-
-    transport = httpx.ASGITransport(app=fastapi_app, raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as raw_client:
-        response = await _upload(
-            raw_client,
-            user,
-            filename=filename,
-            content=_random_bytes("next"),
-            group_id=group["id"],
-            conflict_action="new_version",
-            target_document_id=document_id,
-            title="新的标题",
-        )
-
-    assert response.status_code == 500
-    assert response.text == "Internal Server Error"
-    versions = await _get_version_rows(session, document_id)
-    assert [version.version_no for version in versions] == [2, 1]
-    jobs = await _get_job_rows(session, document_id)
-    assert jobs[-1].status == "queued"
-
-
-async def test_upload_independent_action_renames_conflicting_file(client, user, session):
-    """conflict_action=independent 时为同名冲突另建文档并加上时间戳文件名。"""
-    group = await _create_group(client, user)
-    filename = _random_name()
-    first = await _upload(
-        client, user, filename=filename, content=_random_bytes("原文档"), group_id=group["id"]
-    )
+    first = await _upload(client, user, filename=filename, content=_random_bytes("v1"))
     assert first.status_code == 202
 
-    independent = await _upload(
-        client,
-        user,
-        filename=filename,
-        content=_random_bytes("独立文档"),
-        group_id=group["id"],
-        conflict_action="independent",
-    )
-    assert independent.status_code == 202
-    body = independent.json()
+    second = await _upload(client, user, filename=filename, content=_random_bytes("v2"))
+    assert second.status_code == 202, second.text
+    body = second.json()
     assert body["id"] != first.json()["id"]
     assert body["latest_version"]["original_filename"] != filename
     assert " · " in body["latest_version"]["original_filename"]
-    assert body["group_id"] == group["id"]
+    assert body["kind"] == "material"
 
-    _expire(session)
-    documents = list(
-        await session.scalars(
-            select(Document).where(
-                Document.user_id == user.id, Document.group_id == uuid.UUID(group["id"])
-            )
-        )
-    )
-    assert len(documents) == 2
+    versions = await _get_version_rows(session, first.json()["id"])
+    assert [version.version_no for version in versions] == [1]
 
 
 async def test_upload_token_makes_upload_idempotent(client, user, session):
@@ -492,23 +369,18 @@ async def test_policy_lists_extensions_and_size_limit(client):
     assert "Markdown" in body["format_description"]
 
 
-async def test_preflight_finds_conflicts_and_validates_group(client, user, other_user):
-    """preflight 返回同名候选与 same_content 标记；越权/不存在分组返回 404。"""
-    group = await _create_group(client, user)
+async def test_preflight_is_scoped_by_kind(client, user):
+    """preflight 只在同一桶内找同名候选，并区分内容是否相同。"""
     filename = _random_name()
     content = _random_bytes("preflight")
-    created = await _upload(client, user, filename=filename, content=content, group_id=group["id"])
+    created = await _upload(client, user, filename=filename, content=content, kind="material")
     assert created.status_code == 202
     document_id = created.json()["id"]
 
     same = await client.post(
         f"{BASE}/preflight",
         headers=user.headers,
-        json={
-            "filename": filename,
-            "sha256": hashlib.sha256(content).hexdigest(),
-            "group_id": group["id"],
-        },
+        json={"filename": filename, "sha256": hashlib.sha256(content).hexdigest(), "kind": "material"},
     )
     assert same.status_code == 200
     conflicts = same.json()["conflicts"]
@@ -518,96 +390,80 @@ async def test_preflight_finds_conflicts_and_validates_group(client, user, other
     different = await client.post(
         f"{BASE}/preflight",
         headers=user.headers,
-        json={
-            "filename": filename,
-            "sha256": hashlib.sha256(b"other").hexdigest(),
-            "group_id": group["id"],
-        },
+        json={"filename": filename, "sha256": hashlib.sha256(b"other").hexdigest(), "kind": "material"},
     )
     assert different.status_code == 200
     assert different.json()["conflicts"][0]["same_content"] is False
 
-    no_conflict = await client.post(
+    other_kind = await client.post(
         f"{BASE}/preflight",
         headers=user.headers,
-        json={"filename": _random_name(), "sha256": "a" * 64},
+        json={"filename": filename, "sha256": "a" * 64, "kind": "code"},
     )
-    assert no_conflict.status_code == 200
-    assert no_conflict.json()["conflicts"] == []
+    assert other_kind.status_code == 200
+    assert other_kind.json()["conflicts"] == []
 
-    foreign_group = await _create_group(client, other_user)
-    forbidden = await client.post(
+    invalid = await client.post(
         f"{BASE}/preflight",
         headers=user.headers,
-        json={"filename": filename, "sha256": "a" * 64, "group_id": foreign_group["id"]},
+        json={"filename": filename, "sha256": "a" * 64, "kind": "notes"},
     )
-    assert forbidden.status_code == 404
-
-    foreign_upload = await _upload(
-        client, user, group_id=foreign_group["id"], content=_random_bytes("越权分组")
-    )
-    assert foreign_upload.status_code == 404
+    assert invalid.status_code == 422
 
 
-async def test_list_documents_filters_group_and_scope(client, user, session):
-    """列表只返回当前用户 long_term 文档，并可按分组过滤。"""
-    group = await _create_group(client, user)
-    grouped = await _upload(client, user, group_id=group["id"], content=_random_bytes("分组"))
-    loose = await _upload(client, user, content=_random_bytes("散落"))
-    assert grouped.status_code == 202 and loose.status_code == 202
-    grouped_id, loose_id = grouped.json()["id"], loose.json()["id"]
+async def test_list_documents_filters_by_kind(client, user, session):
+    """列表返回两桶文档，并可按 kind 过滤。"""
+    material = await _upload(client, user, content=_random_bytes("资料"))
+    code = await _upload(client, user, content=_random_bytes("代码"), kind="code")
+    assert material.status_code == 202 and code.status_code == 202
+    material_id, code_id = material.json()["id"], code.json()["id"]
 
     listing = await client.get(BASE, headers=user.headers)
     assert listing.status_code == 200
-    assert {item["id"] for item in listing.json()} == {grouped_id, loose_id}
-    for item in listing.json():
-        assert item["latest_version"]["version_no"] == 1
-        assert item["operation"]["status"] == "queued"
+    assert {item["id"] for item in listing.json()} == {material_id, code_id}
 
-    filtered = await client.get(BASE, headers=user.headers, params={"group_id": group["id"]})
-    assert [item["id"] for item in filtered.json()] == [grouped_id]
-
-    # 其他 scope 的文档不应出现在长期知识库列表中。
-    session.add(Document(user_id=user.id, scope="short_term", title="临时", filename="tmp.md"))
-    await session.commit()
-    after = await client.get(BASE, headers=user.headers)
-    assert {item["id"] for item in after.json()} == {grouped_id, loose_id}
-
-    empty = await client.get(BASE, headers=user.headers, params={"group_id": str(uuid.uuid4())})
-    assert empty.json() == []
+    materials = await client.get(BASE, headers=user.headers, params={"kind": "material"})
+    assert [item["id"] for item in materials.json()] == [material_id]
+    code_only = await client.get(BASE, headers=user.headers, params={"kind": "code"})
+    assert [item["id"] for item in code_only.json()] == [code_id]
 
 
-async def test_get_document_status_and_versions(client, user):
-    """文档详情、状态与版本列表返回同一份最新版本；未知 id 返回 404。"""
-    uploaded = await _upload(client, user, content=_random_bytes("详情"))
+async def test_move_document_between_kinds(client, user, session):
+    """PATCH kind 把文档在资料/代码之间移动。"""
+    uploaded = await _upload(client, user, content=_random_bytes("移动"))
     assert uploaded.status_code == 202
     document_id = uploaded.json()["id"]
 
-    detail = await client.get(f"{BASE}/{document_id}", headers=user.headers)
-    assert detail.status_code == 200
-    assert detail.json()["latest_version"]["id"] == uploaded.json()["latest_version"]["id"]
+    moved = await client.patch(
+        f"{BASE}/{document_id}", headers=user.headers, json={"kind": "code"}
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["kind"] == "code"
 
-    status = await client.get(f"{BASE}/{document_id}/status", headers=user.headers)
-    assert status.status_code == 200
-    assert status.json()["version_no"] == 1
+    invalid = await client.patch(
+        f"{BASE}/{document_id}", headers=user.headers, json={"kind": "notes"}
+    )
+    assert invalid.status_code == 422
 
-    versions = await client.get(f"{BASE}/{document_id}/versions", headers=user.headers)
-    assert versions.status_code == 200
-    assert [version["version_no"] for version in versions.json()] == [1]
-
-    missing = str(uuid.uuid4())
-    assert (await client.get(f"{BASE}/{missing}", headers=user.headers)).status_code == 404
-    assert (await client.get(f"{BASE}/{missing}/status", headers=user.headers)).status_code == 404
-    assert (await client.get(f"{BASE}/{missing}/versions", headers=user.headers)).status_code == 404
+    _expire(session)
+    assert (await _get_document_row(session, document_id)).kind == "code"
 
 
-async def test_preview_and_download_serve_stored_content(client, user, session):
-    """预览使用提取文本；下载返回可访问的预签名 URL，内容与原文件一致。"""
+async def test_get_document_status_and_preview(client, user, session):
+    """文档详情、状态与预览返回同一份最新版本；未知 id 返回 404。"""
     content = "# 预览测试\n\n存储对象内容。\n".encode()
     uploaded = await _upload(client, user, content=content)
     assert uploaded.status_code == 202
     document_id = uploaded.json()["id"]
     version_id = uploaded.json()["latest_version"]["id"]
+
+    detail = await client.get(f"{BASE}/{document_id}", headers=user.headers)
+    assert detail.status_code == 200
+    assert detail.json()["latest_version"]["id"] == version_id
+
+    status = await client.get(f"{BASE}/{document_id}/status", headers=user.headers)
+    assert status.status_code == 200
+    assert status.json()["version_no"] == 1
 
     preview = await client.get(f"{BASE}/{document_id}/preview", headers=user.headers)
     assert preview.status_code == 200
@@ -616,12 +472,8 @@ async def test_preview_and_download_serve_stored_content(client, user, session):
 
     extracted = "# 预览测试\n\n存储对象内容。\n"
     await _set_state(
-        session,
-        document_id,
-        job_status="completed",
-        version_status="indexed",
-        extracted_text=extracted,
-        current=True,
+        session, document_id, job_status="completed", version_status="indexed",
+        extracted_text=extracted, current=True,
     )
     after = await client.get(f"{BASE}/{document_id}/preview", headers=user.headers)
     assert after.json()["text"] == extracted
@@ -631,25 +483,10 @@ async def test_preview_and_download_serve_stored_content(client, user, session):
     stored_version = await session.get(DocumentVersion, uuid.UUID(version_id))
     assert await S3Storage().get_bytes(stored_version.object_key) == content
 
-    download = await client.get(f"{BASE}/{document_id}/download", headers=user.headers)
-    assert download.status_code == 200
-    payload = download.json()
-    assert payload["expires_in"] == 300
-    assert payload["url"].startswith("http")
-    async with httpx.AsyncClient(trust_env=False, timeout=30) as external:
-        fetched = await external.get(payload["url"])
-    assert fetched.status_code == 200
-    assert fetched.content == content
-
-    await _set_state(
-        session,
-        document_id,
-        job_status="completed",
-        version_status="indexed",
-        storage_deleted_at=datetime.now(UTC),
-    )
-    gone = await client.get(f"{BASE}/{document_id}/download", headers=user.headers)
-    assert gone.status_code == 410
+    missing = str(uuid.uuid4())
+    assert (await client.get(f"{BASE}/{missing}", headers=user.headers)).status_code == 404
+    assert (await client.get(f"{BASE}/{missing}/status", headers=user.headers)).status_code == 404
+    assert (await client.get(f"{BASE}/{missing}/preview", headers=user.headers)).status_code == 404
 
 
 async def test_delete_marks_cleanup_and_hides_document(client, user, session):
@@ -728,24 +565,16 @@ async def test_summary_reflects_job_state_transitions(client, user, session):
     assert waiting["processing"] == 0
 
     await _set_state(
-        session,
-        document_id,
-        job_status="failed",
-        version_status="failed",
-        error_code="INVALID_FILE_HEADER",
-        error_message="处理失败",
+        session, document_id, job_status="failed", version_status="failed",
+        error_code="INVALID_FILE_HEADER", error_message="处理失败",
     )
     failed = (await client.get(f"{BASE}/summary", headers=user.headers)).json()
     assert failed["failed"] == 1
     assert failed["waiting"] == 0
 
     _, job = await _set_state(
-        session,
-        document_id,
-        job_status="completed",
-        version_status="indexed",
-        extracted_text="ok",
-        current=True,
+        session, document_id, job_status="completed", version_status="indexed",
+        extracted_text="ok", current=True,
     )
     completed = (await client.get(f"{BASE}/summary", headers=user.headers)).json()
     assert completed["completed"] == 1
@@ -758,23 +587,15 @@ async def test_acknowledge_only_marks_owned_completed_jobs(client, user, other_u
     uploaded = await _upload(client, user)
     document_id = uploaded.json()["id"]
     _, job = await _set_state(
-        session,
-        document_id,
-        job_status="completed",
-        version_status="indexed",
-        extracted_text="ok",
-        current=True,
+        session, document_id, job_status="completed", version_status="indexed",
+        extracted_text="ok", current=True,
     )
 
     other_upload = await _upload(client, other_user)
     other_document_id = other_upload.json()["id"]
     _, other_job = await _set_state(
-        session,
-        other_document_id,
-        job_status="completed",
-        version_status="indexed",
-        extracted_text="ok",
-        current=True,
+        session, other_document_id, job_status="completed", version_status="indexed",
+        extracted_text="ok", current=True,
     )
 
     response = await client.post(
@@ -796,50 +617,6 @@ async def test_acknowledge_only_marks_owned_completed_jobs(client, user, other_u
     assert summary["ready"] == 1
 
 
-async def test_upload_version_appends_and_updates_document(client, user, session):
-    """追加版本接口生成递增 version_no，并同步文档标题与最新版本。"""
-    uploaded = await _upload(client, user, content=_random_bytes("第一版"))
-    assert uploaded.status_code == 202
-    document_id = uploaded.json()["id"]
-    await _set_state(session, document_id, job_status="completed", version_status="indexed", current=True)
-
-    second_content = _random_bytes("第二版")
-    response = await client.post(
-        f"{BASE}/{document_id}/versions",
-        headers=user.headers,
-        files={"file": (_random_name(".txt"), second_content, "text/plain")},
-        data={"title": "新版标题"},
-    )
-    assert response.status_code == 202, response.text
-    version = response.json()
-    assert version["version_no"] == 2
-    assert version["extension"] == ".txt"
-    assert version["sha256"] == hashlib.sha256(second_content).hexdigest()
-
-    versions = await client.get(f"{BASE}/{document_id}/versions", headers=user.headers)
-    assert [item["version_no"] for item in versions.json()] == [2, 1]
-
-    detail = (await client.get(f"{BASE}/{document_id}", headers=user.headers)).json()
-    assert detail["latest_version"]["version_no"] == 2
-    assert detail["active_version"]["version_no"] == 1
-    assert detail["title"] == "新版标题"
-    assert detail["operation"]["status"] == "queued"
-
-
-async def test_upload_version_rejected_while_job_active(client, user):
-    """上一版本仍在处理（queued/running）时追加版本返回 409。"""
-    uploaded = await _upload(client, user)
-    assert uploaded.status_code == 202
-    document_id = uploaded.json()["id"]
-
-    response = await client.post(
-        f"{BASE}/{document_id}/versions",
-        headers=user.headers,
-        files={"file": (_random_name(".md"), b"# next\n", "text/markdown")},
-    )
-    assert response.status_code == 409
-
-
 async def test_retry_resets_failed_version_and_requeues_job(client, user, session, monkeypatch):
     """retry 清空错误、把版本重置为 queued，并创建新的解析任务。"""
     dispatched: list[str] = []
@@ -853,12 +630,8 @@ async def test_retry_resets_failed_version_and_requeues_job(client, user, sessio
     assert uploaded.status_code == 202
     document_id = uploaded.json()["id"]
     await _set_state(
-        session,
-        document_id,
-        job_status="failed",
-        version_status="failed",
-        error_code="DOCUMENT_PROCESSING_FAILED",
-        error_message="处理失败",
+        session, document_id, job_status="failed", version_status="failed",
+        error_code="DOCUMENT_PROCESSING_FAILED", error_message="处理失败",
     )
     jobs_before = await _get_job_rows(session, document_id)
 
@@ -889,13 +662,8 @@ async def test_retry_rejects_version_with_cleaned_storage(client, user, session)
     assert uploaded.status_code == 202
     document_id = uploaded.json()["id"]
     await _set_state(
-        session,
-        document_id,
-        job_status="completed",
-        version_status="indexed",
-        extracted_text="ok",
-        current=True,
-        storage_deleted_at=datetime.now(UTC),
+        session, document_id, job_status="completed", version_status="indexed",
+        extracted_text="ok", current=True, storage_deleted_at=datetime.now(UTC),
     )
 
     response = await client.post(f"{BASE}/{document_id}/retry", headers=user.headers)
@@ -903,8 +671,8 @@ async def test_retry_rejects_version_with_cleaned_storage(client, user, session)
     assert "不支持重新处理" in response.json()["message"]
 
 
-async def test_reindex_queues_job_for_current_version(client, user, session, monkeypatch):
-    """reindex 针对当前版本重新入队，索引状态保留但错误被清空。"""
+async def test_reindex_all_queues_every_indexed_document(client, user, session, monkeypatch):
+    """全量重建只为已索引文档入队；仍在处理中的文档被跳过。"""
     dispatched: list[str] = []
 
     async def fake_dispatch(job_id: str) -> None:
@@ -912,33 +680,22 @@ async def test_reindex_queues_job_for_current_version(client, user, session, mon
 
     monkeypatch.setattr(knowledge_documents, "dispatch_document_job", fake_dispatch)
 
-    uploaded = await _upload(client, user, content=_random_bytes("重建索引"))
-    assert uploaded.status_code == 202
-    document_id = uploaded.json()["id"]
-    version, _ = await _set_state(
-        session,
-        document_id,
-        job_status="completed",
-        version_status="indexed",
-        extracted_text="ok",
-        current=True,
+    indexed = await _upload(client, user, content=_random_bytes("已索引"))
+    pending = await _upload(client, user, content=_random_bytes("处理中"))
+    assert indexed.status_code == 202 and pending.status_code == 202
+    await _set_state(
+        session, indexed.json()["id"], job_status="completed", version_status="indexed",
+        extracted_text="ok", current=True,
     )
-    version_id = version.id
 
-    response = await client.post(f"{BASE}/{document_id}/reindex", headers=user.headers)
+    response = await client.post(f"{BASE}/reindex-all", headers=user.headers)
     assert response.status_code == 202, response.text
-    body = response.json()
-    assert body["id"] == str(version_id)
-    assert body["status"] == "indexed"
-    assert body["error_code"] is None
+    assert response.json()["queued"] == 1
 
-    jobs = await _get_job_rows(session, document_id)
+    jobs = await _get_job_rows(session, indexed.json()["id"])
     assert jobs[-1].status == "queued"
     assert jobs[-1].stage == "parsing"
     assert dispatched[-1] == str(jobs[-1].id)
-
-    again = await client.post(f"{BASE}/{document_id}/reindex", headers=user.headers)
-    assert again.status_code == 409
 
 
 async def test_documents_are_isolated_between_users(client, user, other_user, session):
@@ -951,35 +708,22 @@ async def test_documents_are_isolated_between_users(client, user, other_user, se
     endpoints = [
         ("GET", f"{BASE}/{document_id}"),
         ("GET", f"{BASE}/{document_id}/status"),
-        ("GET", f"{BASE}/{document_id}/versions"),
         ("GET", f"{BASE}/{document_id}/preview"),
-        ("GET", f"{BASE}/{document_id}/download"),
+        ("PATCH", f"{BASE}/{document_id}"),
         ("DELETE", f"{BASE}/{document_id}"),
         ("POST", f"{BASE}/{document_id}/retry"),
-        ("POST", f"{BASE}/{document_id}/reindex"),
     ]
     for method, url in endpoints:
-        response = await client.request(method, url, headers=other_user.headers)
+        response = await client.request(method, url, headers=other_user.headers, json={"kind": "code"} if method == "PATCH" else None)
         assert response.status_code == 404, f"{method} {url} -> {response.status_code}"
-
-    upload_version = await client.post(
-        f"{BASE}/{document_id}/versions",
-        headers=other_user.headers,
-        files={"file": (_random_name(".md"), b"# hijack\n", "text/markdown")},
-    )
-    assert upload_version.status_code == 404
 
     assert (await client.get(BASE, headers=other_user.headers)).json() == []
     other_summary = (await client.get(f"{BASE}/summary", headers=other_user.headers)).json()
     assert other_summary["processing"] == 0
 
     await _set_state(
-        session,
-        document_id,
-        job_status="completed",
-        version_status="indexed",
-        extracted_text="ok",
-        current=True,
+        session, document_id, job_status="completed", version_status="indexed",
+        extracted_text="ok", current=True,
     )
     acknowledge = await client.post(
         f"{BASE}/acknowledge", headers=other_user.headers, json={"job_ids": [job_id]}

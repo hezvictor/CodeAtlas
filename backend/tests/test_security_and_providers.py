@@ -308,7 +308,7 @@ class TestOpenAICompatibleProvider:
         monkeypatch.setenv("CODEATLAS_ALLOW_LOCAL_PROVIDER_URLS", "1")
 
     async def test_complete_normalizes_text_parts(self, monkeypatch):
-        """content 为分段数组时拼成单个字符串，角色强制为 assistant。"""
+        """content 为分段数组时拼成单个字符串。"""
         def handler(request: httpx.Request) -> httpx.Response:
             assert request.url.path.endswith("/chat/completions")
             return _chat_response(
@@ -317,40 +317,30 @@ class TestOpenAICompatibleProvider:
 
         _install_mock_transport(monkeypatch, oc_module, handler)
         provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
-        turn = await provider.complete([{"role": "user", "content": "hi"}], "m")
+        content = await provider.complete([{"role": "user", "content": "hi"}], "m")
 
-        assert turn.message["content"] == "你好"
-        assert turn.message["role"] == "assistant"
+        assert content == "你好"
 
     async def test_complete_rejects_empty_message(self, monkeypatch):
-        """既无正文又无工具调用时视为协议错误。"""
+        """没有正文时视为无效响应。"""
         _install_mock_transport(monkeypatch, oc_module, lambda request: _chat_response({"role": "assistant", "content": "  "}))
         provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
 
-        with pytest.raises(ValueError, match="MODEL_TOOL_PROTOCOL_ERROR"):
+        with pytest.raises(ValueError, match="empty message content"):
             await provider.complete([{"role": "user", "content": "hi"}], "m")
 
     async def test_complete_rejects_non_assistant_role(self, monkeypatch):
         _install_mock_transport(monkeypatch, oc_module, lambda request: _chat_response({"role": "user", "content": "hi"}))
         provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
 
-        with pytest.raises(ValueError, match="MODEL_TOOL_PROTOCOL_ERROR"):
+        with pytest.raises(ValueError, match="invalid assistant message"):
             await provider.complete([{"role": "user", "content": "hi"}], "m")
 
-    async def test_complete_rejects_duplicate_tool_call_ids(self, monkeypatch):
-        """重复的 tool_call id 会让工具结果串线，必须拒绝。"""
-        message = {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {"id": "same", "type": "function", "function": {"name": "f", "arguments": "{}"}},
-                {"id": "same", "type": "function", "function": {"name": "f", "arguments": "{}"}},
-            ],
-        }
-        _install_mock_transport(monkeypatch, oc_module, lambda request: _chat_response(message))
+    async def test_complete_rejects_non_text_content(self, monkeypatch):
+        _install_mock_transport(monkeypatch, oc_module, lambda request: _chat_response({"role": "assistant", "content": 123}))
         provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
 
-        with pytest.raises(ValueError, match="MODEL_TOOL_PROTOCOL_ERROR"):
+        with pytest.raises(ValueError, match="empty message content"):
             await provider.complete([{"role": "user", "content": "hi"}], "m")
 
     async def test_list_models_skips_entries_without_id(self, monkeypatch):
@@ -362,55 +352,7 @@ class TestOpenAICompatibleProvider:
         provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
 
         models = await provider.list_models()
-        assert [model.name for model in models] == ["a"]
-
-    async def test_test_model_marks_full_capabilities(self, monkeypatch):
-        """基础对话 + 工具探针都通过时，capabilities 全部 verified。"""
-        calls = {"index": 0}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            calls["index"] += 1
-            body = json.loads(request.content)
-            if body.get("tools"):
-                return _chat_response(
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {"id": "call-1", "type": "function", "function": {"name": "codeatlas_probe", "arguments": "{}"}}
-                        ],
-                    }
-                )
-            return _chat_response({"role": "assistant", "content": "OK"})
-
-        _install_mock_transport(monkeypatch, oc_module, handler)
-        provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
-
-        result = await provider.test_model("m")
-        assert result.ok is True
-        assert result.status == "verified"
-        assert result.capabilities == {
-            "chat": "verified",
-            "tool_calling": "verified",
-            "tool_result": "verified",
-        }
-
-    async def test_test_model_reports_auth_failure(self, monkeypatch):
-        _install_mock_transport(monkeypatch, oc_module, lambda request: httpx.Response(401, json={"error": "nope"}))
-        provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
-
-        result = await provider.test_model("m")
-        assert result.ok is False
-        assert result.status == "failed"
-        assert "HTTP 401" in (result.error or "")
-
-    async def test_test_model_reports_transient_server_error(self, monkeypatch):
-        _install_mock_transport(monkeypatch, oc_module, lambda request: httpx.Response(503, json={}))
-        provider = OpenAICompatibleChatProvider("http://127.0.0.1:9000/v1", "k")
-
-        result = await provider.test_model("m")
-        assert result.ok is False
-        assert result.status == "incomplete"
+        assert models == ["a"]
 
 
 class TestRerankerProvider:

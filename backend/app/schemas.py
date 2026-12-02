@@ -99,7 +99,7 @@ class BulkConversationRequest(BaseModel):
 
 class ConversationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    id: uuid.UUID; user_id: uuid.UUID; title: str; mode: str; pinned: bool; selected_chat_model_id: uuid.UUID | None = None; created_at: datetime; updated_at: datetime
+    id: uuid.UUID; user_id: uuid.UUID; title: str; mode: str; pinned: bool; created_at: datetime; updated_at: datetime
 
 
 class DashboardResponse(BaseModel):
@@ -110,7 +110,7 @@ class DashboardResponse(BaseModel):
 
 class MessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    id: uuid.UUID; conversation_id: uuid.UUID; role: str; content: str; status: str; model: str | None; chat_model_id: uuid.UUID | None = None; model_name_snapshot: str | None = None; retrieved_chunk_ids: list[uuid.UUID]
+    id: uuid.UUID; conversation_id: uuid.UUID; role: str; content: str; status: str; model: str | None; model_name_snapshot: str | None = None; retrieved_chunk_ids: list[uuid.UUID]
     duration_ms: int | None; problem_id: uuid.UUID | None
     mode: str; solution_language: str | None; created_at: datetime; position: int
 class MessagePage(BaseModel):
@@ -122,7 +122,6 @@ class ChatRequest(BaseModel):
     content: str = Field(min_length=1, max_length=20000)
     mode: str = Field(default="normal", pattern="^(normal|acm_analysis|acm_solution)$")
     solution_language: str | None = Field(default=None, pattern="^(cpp|java|python)$")
-    chat_model_id: uuid.UUID | None = None
     reuse_last_user: bool = False
     problem_id: uuid.UUID | None = None
 
@@ -276,28 +275,7 @@ class RetryRequest(BaseModel):
         return stripped
 
 
-class KnowledgeGroupCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    description: str | None = Field(default=None, max_length=2000)
-
-    @field_validator("name", "description")
-    @classmethod
-    def normalize_text(cls, value):
-        return value.strip() if value is not None else value
-
-
-class KnowledgeGroupUpdate(KnowledgeGroupCreate):
-    pass
-
-
-class KnowledgeGroupResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    id: uuid.UUID
-    user_id: uuid.UUID
-    name: str
-    description: str | None
-    created_at: datetime
-    updated_at: datetime
+KnowledgeKind = Literal["material", "code"]
 
 
 class DocumentVersionResponse(BaseModel):
@@ -340,8 +318,7 @@ class DocumentResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
     user_id: uuid.UUID
-    group_id: uuid.UUID | None
-    scope: str = "long_term"
+    kind: str = "material"
     title: str
     created_at: datetime
     updated_at: datetime
@@ -359,6 +336,41 @@ class DocumentPreviewResponse(BaseModel):
     text: str
 
 
+class DocumentKindUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: KnowledgeKind
+
+
+class SourceQuote(BaseModel):
+    chunk_id: uuid.UUID | None
+    message_id: uuid.UUID
+    quote: str
+
+
+class SourceDocument(BaseModel):
+    document_id: uuid.UUID
+    kind: str
+    title: str
+    filename: str | None
+    cited: bool
+    hits: int
+    last_used_at: datetime
+    deleted: bool = False
+    quotes: list[SourceQuote] = Field(default_factory=list)
+
+
+class TemporaryFileSummary(BaseModel):
+    id: str
+    original_filename: str | None = None
+    title: str | None = None
+    status: str | None = None
+
+
+class SessionSourcesResponse(BaseModel):
+    documents: list[SourceDocument]
+    temporary_files: list[TemporaryFileSummary]
+
+
 class CitationSourceResponse(BaseModel):
     source_deleted: bool = False
     id: uuid.UUID
@@ -366,9 +378,7 @@ class CitationSourceResponse(BaseModel):
     document_id: uuid.UUID
     document_title: str
     original_filename: str
-    group_id: uuid.UUID | None
-    group_name: str | None
-    source_scope: str
+    kind: str
     quote: str
     score: float
     rank: int
@@ -382,28 +392,44 @@ class DocumentUploadPolicyResponse(BaseModel):
     format_description: str
 
 
-class ModelConnectionCreate(BaseModel):
+ModelKind = Literal["chat", "embedding", "reranker"]
+
+
+class ModelConfigCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: ModelKind
     name: str = Field(min_length=1, max_length=100)
     base_url: str = Field(min_length=1, max_length=500)
+    model_name: str = Field(min_length=1, max_length=200)
     api_key: str = Field(min_length=1, max_length=500)
+    context_window_tokens: int | None = Field(default=None, ge=256, le=2_000_000)
 
-    @field_validator("name", "base_url", "api_key")
+    @field_validator("name", "base_url", "model_name", "api_key")
     @classmethod
-    def normalize_connection_text(cls, value: str) -> str:
+    def normalize_config_text(cls, value: str) -> str:
         value = value.strip()
         if not value:
             raise ValueError("value must not be blank")
         return value
 
+    @model_validator(mode="after")
+    def validate_context_window(self):
+        if self.kind != "chat" and self.context_window_tokens is not None:
+            raise ValueError("context_window_tokens is only available for chat models")
+        return self
 
-class ModelConnectionUpdate(BaseModel):
+
+class ModelConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=100)
     base_url: str | None = Field(default=None, min_length=1, max_length=500)
+    model_name: str | None = Field(default=None, min_length=1, max_length=200)
     api_key: str | None = Field(default=None, min_length=1, max_length=500)
+    context_window_tokens: int | None = Field(default=None, ge=256, le=2_000_000)
 
-    @field_validator("name", "base_url", "api_key")
+    @field_validator("name", "base_url", "model_name", "api_key")
     @classmethod
-    def normalize_optional_connection_text(cls, value: str | None) -> str | None:
+    def normalize_optional_config_text(cls, value: str | None) -> str | None:
         if value is None:
             return value
         value = value.strip()
@@ -411,95 +437,44 @@ class ModelConnectionUpdate(BaseModel):
             raise ValueError("value must not be blank")
         return value
 
-
-class ChatModelCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    context_window_tokens: int | None = Field(default=None, ge=256, le=2_000_000)
-
-    @field_validator("name")
-    @classmethod
-    def normalize_model_name(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("model name must not be blank")
-        return value
+    @model_validator(mode="after")
+    def has_changes(self):
+        if not self.model_fields_set:
+            raise ValueError("at least one field is required")
+        return self
 
 
-class ModelConnectionResponse(BaseModel):
+class ModelConfigResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
+    kind: str
     name: str
     base_url: str
-    status: str
-    last_error: str | None
+    model_name: str
+    context_window_tokens: int | None = None
+    enabled: bool = False
+    status: str = "unverified"
+    verification_error: str | None = None
+    last_tested_at: datetime | None = None
+    has_api_key: bool = False
     created_at: datetime
     updated_at: datetime
 
 
-class ChatModelResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    id: uuid.UUID
-    connection_id: uuid.UUID
-    connection_name: str | None = None
-    name: str
-    source: str
-    status: str
-    verification_error: str | None
-    last_tested_at: datetime | None
-    is_default: bool = False
-    capabilities: dict[str, str] = Field(default_factory=dict)
-    context_window_tokens: int | None = None
-
-
-class ChatModelUpdate(BaseModel):
+class RemoteModelsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    context_window_tokens: int | None = Field(ge=256, le=2_000_000)
-
-
-class EmbeddingConfigUpdate(BaseModel):
+    base_url: str = Field(min_length=1, max_length=500)
     api_key: str = Field(min_length=1, max_length=500)
 
-    @field_validator("api_key")
+    @field_validator("base_url", "api_key")
     @classmethod
-    def normalize_embedding_key(cls, value: str) -> str:
+    def normalize_remote_text(cls, value: str) -> str:
         value = value.strip()
         if not value:
-            raise ValueError("api_key must not be blank")
+            raise ValueError("value must not be blank")
         return value
 
 
-class EmbeddingConfigResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    model_name: str
-    status: str
-    verification_error: str | None
-    last_tested_at: datetime | None
-    configured: bool
-    source: str
-
-
-class RerankerConfigUpdate(BaseModel):
-    base_url: str = Field(min_length=1, max_length=500)
-    api_key: str | None = Field(default=None, min_length=1, max_length=500)
-    model_name: str = Field(min_length=1, max_length=120)
-
-    @field_validator("api_key")
-    @classmethod
-    def normalize_optional_reranker_key(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("api_key must not be blank")
-        return value
-
-
-class RerankerConfigResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    base_url: str | None
-    model_name: str
-    status: str
-    verification_error: str | None
-    last_tested_at: datetime | None
-    configured: bool
-    source: str
+class RemoteModelsResponse(BaseModel):
+    items: list[str] = Field(default_factory=list)
+    error: str | None = None

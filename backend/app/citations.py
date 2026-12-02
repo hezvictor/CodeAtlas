@@ -4,7 +4,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import Citation, Document, DocumentChunk, DocumentVersion, KnowledgeGroup, Message
+from .models import Citation, Document, DocumentChunk, DocumentVersion, Message
 from .retrieval import RankedChunk
 
 _CITATION = re.compile(r"\[cite:([^\]]+)\]")
@@ -34,6 +34,19 @@ def strip_bare_evidence_ids(text: str, allowed_ids: set[str], extra_ids: set[str
     return re.sub(r"[ \t]{2,}", " ", text)
 
 
+async def _document_metadata(session: AsyncSession, item: RankedChunk) -> tuple[UUID | None, str | None, str | None, str | None]:
+    if item.document_id is not None:
+        return item.document_id, item.document_title, item.file_name, item.kind
+    if item.document_version_id is None:
+        return None, None, None, None
+    row = (await session.execute(
+        select(Document.id, Document.title, DocumentVersion.original_filename, Document.kind)
+        .join(Document, DocumentVersion.document_id == Document.id)
+        .where(DocumentVersion.id == item.document_version_id)
+    )).first()
+    return row if row else (None, None, None, None)
+
+
 async def persist_citations(session: AsyncSession, message_id: UUID, text: str, retrieved: list[RankedChunk],
                             extra_ids: set[str] | None = None) -> tuple[str, list[Citation]]:
     allowed = {str(item.chunk_id) for item in retrieved}
@@ -47,15 +60,13 @@ async def persist_citations(session: AsyncSession, message_id: UUID, text: str, 
         # Hold a key-share lock until the caller commits so cleanup cannot
         # remove a chunk between this check and insertion of its citation.
         chunk_id = await session.scalar(select(DocumentChunk.id).where(DocumentChunk.id == item.chunk_id).with_for_update(read=True, key_share=True))
-        record = Citation(message_id=message_id, chunk_id=chunk_id, chunk_id_snapshot=item.chunk_id, quote=item.content[:500], score=item.score, rank=rank, locator=item.locator or {}, is_valid=True)
-        metadata = (await session.execute(select(DocumentVersion, Document, KnowledgeGroup).join(Document, DocumentVersion.document_id == Document.id).outerjoin(KnowledgeGroup, Document.group_id == KnowledgeGroup.id).where(DocumentVersion.id == item.document_version_id))).first() if item.document_version_id else None
-        if metadata:
-            version, document, group = metadata
-            record.document_id_snapshot = document.id
-            record.document_title_snapshot = document.title
-            record.original_filename_snapshot = version.original_filename
-            record.group_name_snapshot = group.name if group else None
-            record.source_scope = document.scope
+        document_id, title, filename, kind = await _document_metadata(session, item)
+        record = Citation(
+            message_id=message_id, chunk_id=chunk_id, chunk_id_snapshot=item.chunk_id,
+            quote=item.content[:500], score=item.score, rank=rank, locator=item.locator or {}, is_valid=True,
+            document_id_snapshot=document_id, document_title_snapshot=title,
+            original_filename_snapshot=filename, document_kind_snapshot=kind,
+        )
         records.append(record)
     session.add_all(records)
     return cleaned, records
@@ -75,13 +86,12 @@ async def citation_sources(
     from .models import Conversation
 
     stmt = (
-        select(Citation, DocumentChunk, DocumentVersion, Document, KnowledgeGroup)
+        select(Citation, DocumentChunk, DocumentVersion, Document)
         .join(Message, Citation.message_id == Message.id)
         .join(Conversation, Message.conversation_id == Conversation.id)
         .outerjoin(DocumentChunk, Citation.chunk_id == DocumentChunk.id)
         .outerjoin(DocumentVersion, DocumentChunk.document_version_id == DocumentVersion.id)
         .outerjoin(Document, DocumentVersion.document_id == Document.id)
-        .outerjoin(KnowledgeGroup, Document.group_id == KnowledgeGroup.id)
         .where(
             Citation.message_id == message_id,
             Message.conversation_id == conversation_id,
@@ -98,9 +108,7 @@ async def citation_sources(
             "document_id": document.id if document else citation.document_id_snapshot,
             "document_title": document.title if document else citation.document_title_snapshot,
             "original_filename": version.original_filename if version else citation.original_filename_snapshot,
-            "group_id": group.id if group else None,
-            "group_name": group.name if group else citation.group_name_snapshot,
-            "source_scope": document.scope if document else citation.source_scope,
+            "kind": document.kind if document else citation.document_kind_snapshot,
             "source_deleted": document is None or document.deleted_at is not None,
             "quote": citation.quote,
             "score": citation.score,
@@ -108,5 +116,5 @@ async def citation_sources(
             "locator": citation.locator or {},
             "citation_marker": f"[cite:{citation.chunk_id_snapshot or citation.chunk_id}]",
         }
-        for citation, _chunk, version, document, group in rows
+        for citation, _chunk, version, document in rows
     ]

@@ -8,7 +8,6 @@ import assert from "node:assert/strict";
 import {
   KNOWLEDGE_CHANGED,
   acknowledgeVisible,
-  canLeaveBatch,
   documentProcessing,
   documentProgress,
   type DocumentJob,
@@ -54,26 +53,14 @@ function job(overrides: Partial<DocumentJob> = {}): DocumentJob {
 function document(overrides: Partial<KnowledgeDocument> = {}): KnowledgeDocument {
   return {
     id: "doc-1",
+    kind: "material",
     title: "算法笔记",
-    group_id: null,
     latest_version: null,
     active_version: null,
     operation: null,
     ...overrides,
   };
 }
-
-test("空批次和全部已保存/已跳过的批次都允许离开", () => {
-  assert.equal(canLeaveBatch([]), true, "空数组 every 为真，等价于没有未保存文件");
-  assert.equal(canLeaveBatch(["stored", "skipped"]), true);
-  assert.equal(canLeaveBatch(["stored"]), true);
-});
-
-test("任何未保存状态都会阻止离开", () => {
-  for (const state of ["ready", "checking", "conflict", "uploading", "saving", "failed"]) {
-    assert.equal(canLeaveBatch(["stored", state]), false, `${state} 不应被视为安全状态`);
-  }
-});
 
 test("删除中的文档不展示索引进度，只展示清理状态", () => {
   const pending = documentProgress(document({ deleted_at: "2026-01-01T00:00:00Z" }));

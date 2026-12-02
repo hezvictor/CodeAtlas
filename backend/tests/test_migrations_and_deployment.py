@@ -23,13 +23,13 @@ class TestMigrationScripts:
     def test_single_head(self):
         """多 head 会让 alembic upgrade head 变得不确定，必须只有一个。"""
         heads = _script_directory().get_heads()
-        assert heads == ["0018_drop_unused_columns"]
+        assert heads == ["0020_knowledge_kinds"]
 
     def test_revision_chain_is_linear_and_complete(self):
         """从 base 到 head 必须是一条无分支、无断档的链。"""
         script = _script_directory()
         revisions = list(script.walk_revisions())
-        assert len(revisions) == 18
+        assert len(revisions) == 20
 
         for current, parent in zip(revisions, revisions[1:], strict=False):
             assert current.down_revision == (parent.revision if parent else None)
@@ -43,7 +43,7 @@ class TestMigrationScripts:
 class TestDatabaseSchema:
     async def test_alembic_version_matches_head(self, session):
         version = await session.scalar(text("SELECT version_num FROM alembic_version"))
-        assert version == "0018_drop_unused_columns"
+        assert version == "0020_knowledge_kinds"
 
     async def test_pgvector_extension_is_enabled(self, session):
         """向量检索依赖 pgvector 扩展，缺了它上传索引会直接失败。"""
@@ -89,19 +89,18 @@ class TestDatabaseSchema:
             "conversations",
             "messages",
             "problems",
-            "knowledge_groups",
             "documents",
             "document_versions",
             "document_chunks",
             "document_jobs",
             "citations",
-            "model_connections",
-            "chat_models",
+            "message_sources",
+            "model_configs",
             "chat_runs",
-            "embedding_configs",
-            "reranker_configs",
         }
         assert expected <= tables
+        assert "knowledge_groups" not in tables
+        assert not {"model_connections", "chat_models", "embedding_configs", "reranker_configs"} & tables
 
     async def test_unique_active_run_index_prevents_duplicates(self, session):
         """同一会话只能有一个活跃 run，由部分唯一索引兜底。"""

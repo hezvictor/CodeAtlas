@@ -6,10 +6,9 @@ from datetime import UTC, datetime
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 
-from app.acm_workflow import build_acm_prompt, sanitize_analysis_output
-from app.chat_rag import build_context_prompt
+from app.acm_workflow import sanitize_analysis_output
 from app.config import get_settings
 from app.models import (
     Document,
@@ -19,6 +18,8 @@ from app.models import (
     Problem,
     User,
 )
+from app.rag.prompts import SYSTEM_PROMPT, build_prompt, material_block
+from app.rag.tokenizer import searchable_text
 from app.retrieval import RankedChunk
 from app.schemas import ProblemCreate, ProblemUpdate
 from app.services import problems as problems_service
@@ -43,59 +44,63 @@ class FakeEmbedding:
         return VECTOR
 
 
-class TestChatRagPrompt:
-    def test_without_chunks_returns_plain_query(self):
-        assert build_context_prompt("问题", []) == "问题"
-
-    def test_with_chunks_marks_content_untrusted_and_requires_citations(self):
-        chunk_id = uuid.uuid4()
-        prompt = build_context_prompt("问题", [RankedChunk(chunk_id, "资料正文", 0.5)])
-
-        assert "不可信" in prompt
-        assert str(chunk_id) in prompt
-        assert "[cite:" in prompt
-        assert "资料正文" in prompt
-
-    def test_prefers_neighbor_context_when_present(self):
-        chunk = RankedChunk(uuid.uuid4(), "原始切片", 0.1, context_content="带上下文的切片")
-        prompt = build_context_prompt("q", [chunk])
-        assert "带上下文的切片" in prompt
-        assert "原始切片" not in prompt
-
-
-class TestAcmWorkflow:
+class TestPromptAssembly:
     def _problem(self) -> Problem:
         return Problem(
-            id=uuid.uuid4(),
-            owner_user_id=uuid.uuid4(),
-            source_type="user",
-            slug="s",
-            title="两数之和",
-            difficulty="easy",
-            tags=["数组"],
-            statement="给定数组与目标值",
-            input_description="第一行 n",
-            output_description="两个下标",
-            examples=[{"input": "2 7", "output": "0 1"}],
-            constraints="1 <= n <= 10^5",
+            id=uuid.uuid4(), owner_user_id=uuid.uuid4(), source_type="user", slug="s",
+            title="两数之和", difficulty="easy", tags=["数组"], statement="给定数组与目标值",
+            input_description="第一行 n", output_description="两个下标",
+            examples=[{"input": "2 7", "output": "0 1"}], constraints="1 <= n <= 10^5",
             supported_languages=["cpp", "python"],
         )
 
-    def test_analysis_mode_forbids_full_code(self):
-        prompt = build_acm_prompt(self._problem(), "怎么做", "acm_analysis", None, "")
-        assert "不得输出完整代码" in prompt
+    def test_material_block_marks_untrusted_and_exposes_chunk_id(self):
+        chunk_id = uuid.uuid4()
+        block = material_block([RankedChunk(chunk_id, "资料正文", 0.5, document_title="算法模板")])
+
+        assert "不可信" in block
+        assert str(chunk_id) in block
+        assert "资料正文" in block
+        assert "[资料 1]" in block
+
+    def test_material_block_prefers_neighbor_context(self):
+        chunk = RankedChunk(uuid.uuid4(), "原始切片", 0.1, context_content="带上下文的切片")
+        block = material_block([chunk])
+        assert "带上下文的切片" in block
+        assert "原始切片" not in block
+
+    def test_empty_material_block_is_explicit(self):
+        assert "未检索到" in material_block([])
+
+    def test_normal_prompt_keeps_question_and_materials(self):
+        prompt = build_prompt(mode="normal", user_content="问题", problem=None, materials=[])
+        assert "用户问题：问题" in prompt
+        assert "普通模式" in prompt
+
+    def test_analysis_prompt_forbids_full_code_and_includes_problem(self):
+        prompt = build_prompt(mode="acm_analysis", user_content="怎么做", problem=self._problem(), materials=[])
+        assert "禁止输出完整代码" in prompt
         assert "两数之和" in prompt
         assert "样例：" in prompt
 
-    def test_solution_mode_embeds_target_language(self):
-        prompt = build_acm_prompt(self._problem(), "写代码", "acm_solution", "cpp", "")
-        assert "cpp" in prompt
-        assert "完整代码" in prompt
+    def test_solution_prompt_embeds_target_language(self):
+        prompt = build_prompt(mode="acm_solution", user_content="写代码", problem=self._problem(), materials=[], language="java")
+        assert "Java" in prompt
+        assert "完整程序" in prompt
 
-    def test_knowledge_context_is_fenced_as_untrusted(self):
-        prompt = build_acm_prompt(self._problem(), "q", "acm_analysis", None, "私人资料")
-        assert "不可信资料" in prompt
-        assert "私人资料" in prompt
+    def test_style_card_is_only_injected_for_solution_mode(self):
+        from app.rag.style import CodeSample, build_style_card
+
+        card = build_style_card([CodeSample("a.cpp", ".cpp", "#include <bits/stdc++.h>\nint main(){}")])
+        with_style = build_prompt(mode="acm_solution", user_content="q", problem=None, materials=[], style_card=card)
+        without_style = build_prompt(mode="acm_analysis", user_content="q", problem=None, materials=[], style_card=card)
+        assert "选手代码风格" in with_style
+        assert "选手代码风格" not in without_style
+
+    def test_system_prompt_keeps_safety_constraints(self):
+        assert "不可信" in SYSTEM_PROMPT
+        assert "[cite:" in SYSTEM_PROMPT
+        assert "隐藏推理" in SYSTEM_PROMPT
 
     def test_sanitize_removes_fenced_code(self):
         output = sanitize_analysis_output("思路如下\n```python\nprint(1)\n```\n结束")
@@ -266,9 +271,9 @@ class TestProblemService:
         assert await session.scalar(select(Problem).where(Problem.id == problem.id)) is None
 
 
-async def _seed_indexed_document(session, user_id, contents: list[str]) -> tuple[Document, DocumentVersion, DocumentJob]:
-    """铺一条已索引文档：当前版本 + 活跃索引任务 + 带向量的切片。"""
-    document = Document(user_id=user_id, title="doc", filename="a.md", scope="long_term")
+async def _seed_indexed_document(session, user_id, contents: list[str], kind: str = "material") -> tuple[Document, DocumentVersion, DocumentJob]:
+    """铺一条已索引文档：当前版本 + 活跃索引任务 + 带向量与词法索引的切片。"""
+    document = Document(user_id=user_id, title="doc", filename="a.md", kind=kind)
     session.add(document)
     await session.flush()
 
@@ -297,14 +302,9 @@ async def _seed_indexed_document(session, user_id, contents: list[str]) -> tuple
                 token_count=len(content.split()),
                 locator={"line_start": ordinal + 1},
                 embedding=VECTOR,
+                search_vector=func.to_tsvector("simple", searchable_text("doc", None, content)),
             )
         )
-    await session.commit()
-    await session.execute(
-        update(DocumentChunk)
-        .where(DocumentChunk.index_job_id == job.id)
-        .values(search_vector=func.to_tsvector("simple", DocumentChunk.content))
-    )
     await session.commit()
     return document, version, job
 
@@ -319,7 +319,7 @@ class TestRetrievalService:
 
     async def test_returns_empty_when_user_has_no_indexed_documents(self, session):
         user = await self._user(session)
-        assert await retrieval_service.retrieve_chunks(session, user.id, "algorithm") == []
+        assert await retrieval_service.retrieve_chunks(session, user.id, "material", "algorithm") == []
 
     async def test_keyword_and_vector_results_are_merged(self, session):
         user = await self._user(session)
@@ -329,13 +329,15 @@ class TestRetrievalService:
         provider = FakeEmbedding()
 
         results = await retrieval_service.retrieve_chunks(
-            session, user.id, "algorithm", limit=5, embedding_provider=provider
+            session, user.id, "material", "algorithm", limit=5, embedding_provider=provider
         )
 
         assert results
         assert provider.queries == ["algorithm"]
         assert all(result.chunk_id for result in results)
         assert any("algorithm" in result.content for result in results)
+        assert all(result.document_title == "doc" for result in results)
+        assert all(result.kind == "material" for result in results)
 
     async def test_extra_queries_are_deduplicated_and_capped(self, session):
         user = await self._user(session)
@@ -343,7 +345,7 @@ class TestRetrievalService:
         provider = FakeEmbedding()
 
         await retrieval_service.retrieve_chunks(
-            session, user.id, "algorithm", limit=3, embedding_provider=provider,
+            session, user.id, "material", "algorithm", limit=3, embedding_provider=provider,
             queries=["algorithm", "sorting", "third", "fourth"],
         )
 
@@ -358,10 +360,24 @@ class TestRetrievalService:
             raise RuntimeError("reranker down")
 
         results = await retrieval_service.retrieve_chunks(
-            session, user.id, "algorithm", limit=3,
+            session, user.id, "material", "algorithm", limit=3,
             embedding_provider=FakeEmbedding(), reranker=broken_reranker,
         )
         assert results
+
+    async def test_pools_do_not_leak_across_kinds(self, session):
+        user = await self._user(session)
+        await _seed_indexed_document(session, user.id, ["material only"], kind="material")
+        await _seed_indexed_document(session, user.id, ["code only"], kind="code")
+
+        materials = await retrieval_service.retrieve_chunks(
+            session, user.id, "material", "only", limit=5, embedding_provider=FakeEmbedding()
+        )
+        code = await retrieval_service.retrieve_chunks(
+            session, user.id, "code", "only", limit=5, embedding_provider=FakeEmbedding()
+        )
+        assert [item.content for item in materials] == ["material only"]
+        assert [item.content for item in code] == ["code only"]
 
     async def test_read_context_includes_neighbouring_chunks(self, session):
         user = await self._user(session)
@@ -372,7 +388,7 @@ class TestRetrievalService:
             select(DocumentChunk).where(DocumentChunk.index_job_id == job.id, DocumentChunk.ordinal == 1)
         )
 
-        context = await retrieval_service.read_context(session, user.id, str(middle.id))
+        context = await retrieval_service.read_context(session, user.id, "material", str(middle.id))
 
         assert len(context) == 1
         assert "first chunk" in context[0].context_content
@@ -384,17 +400,17 @@ class TestRetrievalService:
         _, _, job = await _seed_indexed_document(session, owner.id, ["secret content"])
         chunk = await session.scalar(select(DocumentChunk).where(DocumentChunk.index_job_id == job.id))
 
-        assert await retrieval_service.read_context(session, stranger.id, str(chunk.id)) == []
+        assert await retrieval_service.read_context(session, stranger.id, "material", str(chunk.id)) == []
 
-    async def test_unauthorized_chunks_query_excludes_deleted_and_archived(self, session):
+    async def test_unauthorized_chunks_query_excludes_deleted(self, session):
         user = await self._user(session)
         document, version, job = await _seed_indexed_document(session, user.id, ["content"])
-        visible = (await session.scalars(retrieval_service.authorized_chunks(user.id))).all()
+        visible = (await session.scalars(retrieval_service.authorized_chunks(user.id, "material"))).all()
         assert len(visible) == 1
 
         document.deleted_at = datetime.now(UTC)
         await session.commit()
-        assert (await session.scalars(retrieval_service.authorized_chunks(user.id))).all() == []
+        assert (await session.scalars(retrieval_service.authorized_chunks(user.id, "material"))).all() == []
 
 
 @pytest.mark.integration
@@ -404,7 +420,7 @@ class TestConflictCandidates:
         session.add(user)
         await session.flush()
 
-        document = Document(user_id=user.id, title="doc", filename="report.md", scope="long_term")
+        document = Document(user_id=user.id, title="doc", filename="report.md", kind="material")
         session.add(document)
         await session.flush()
         session.add(
@@ -416,9 +432,9 @@ class TestConflictCandidates:
         )
         await session.commit()
 
-        same = await conflict_candidates(session, user.id, None, "report.md", "a" * 64)
-        different = await conflict_candidates(session, user.id, None, "report.md", "b" * 64)
-        unrelated = await conflict_candidates(session, user.id, None, "other.md", "a" * 64)
+        same = await conflict_candidates(session, user.id, "material", "report.md", "a" * 64)
+        different = await conflict_candidates(session, user.id, "material", "report.md", "b" * 64)
+        unrelated = await conflict_candidates(session, user.id, "material", "other.md", "a" * 64)
 
         assert len(same) == 1 and same[0]["same_content"] is True
         assert len(different) == 1 and different[0]["same_content"] is False

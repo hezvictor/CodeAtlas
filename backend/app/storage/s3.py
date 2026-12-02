@@ -9,11 +9,11 @@ from botocore.config import Config
 from ..config import get_settings
 
 
-def object_key_for(user_id: str, group_id: str | None, document_id: str, version_no: int, filename: str) -> str:
+def object_key_for(user_id: str, kind: str, document_id: str, version_no: int, filename: str) -> str:
     safe_name = PurePath(filename).name
     safe_name = re.sub(r"[\x00-\x1f/\\]", "_", safe_name)[:255] or "document"
-    scope_key = group_id or "long-term"
-    return f"users/{user_id}/scopes/{scope_key}/documents/{document_id}/versions/{version_no}/{safe_name}"
+    bucket = kind if kind in {"material", "code"} else "material"
+    return f"users/{user_id}/kinds/{bucket}/documents/{document_id}/versions/{version_no}/{safe_name}"
 
 
 class S3Storage:

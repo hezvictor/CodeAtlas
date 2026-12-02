@@ -16,9 +16,7 @@ from .routers.auth import router as auth_router
 from .routers.conversations import router as conversations_router
 from .routers.dashboard import router as dashboard_router
 from .routers.knowledge_documents import router as knowledge_documents_router
-from .routers.knowledge_groups import router as knowledge_groups_router
-from .routers.model_connections import router as model_connections_router
-from .routers.model_connections import utility_router as model_utility_router
+from .routers.model_configs import router as model_configs_router
 from .routers.problems import router as problems_router
 from .routers.temporary_files import router as temporary_files_router
 from .routers.users import router as users_router
@@ -26,6 +24,23 @@ from .routers.users import router as users_router
 settings = get_settings()
 configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
+
+
+def _frontend_origins() -> list[str]:
+    """Allow the configured frontend plus the localhost/127.0.0.1 alias.
+
+    Developers commonly open the same dev server as either name; CORS must not
+    depend on which spelling was used in the browser address bar.
+    """
+    origins = {settings.frontend_url.rstrip("/")}
+    for origin in list(origins):
+        if "://localhost:" in origin:
+            origins.add(origin.replace("://localhost:", "://127.0.0.1:", 1))
+        elif "://127.0.0.1:" in origin:
+            origins.add(origin.replace("://127.0.0.1:", "://localhost:", 1))
+        if "://localhost:" in origin or "://127.0.0.1:" in origin:
+            origins.add(origin.replace("://localhost:", "://[::1]:", 1).replace("://127.0.0.1:", "://[::1]:", 1))
+    return sorted(origins)
 
 
 async def _validate_embedding_database() -> None:
@@ -90,7 +105,7 @@ async def request_logging(request, call_next):
         request_id.reset(token)
 
 
-app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_url], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=_frontend_origins(), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 
 @app.middleware("http")
@@ -109,10 +124,8 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
 app.include_router(temporary_files_router, prefix="/api/v1")
 app.include_router(users_router, prefix="/api/v1")
-app.include_router(knowledge_groups_router, prefix="/api/v1")
 app.include_router(knowledge_documents_router, prefix="/api/v1")
-app.include_router(model_utility_router, prefix="/api/v1")
-app.include_router(model_connections_router, prefix="/api/v1")
+app.include_router(model_configs_router, prefix="/api/v1")
 app.include_router(problems_router, prefix="/api/v1")
 app.include_router(dashboard_router, prefix="/api/v1")
 

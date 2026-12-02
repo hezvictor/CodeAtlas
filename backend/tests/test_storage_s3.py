@@ -11,24 +11,24 @@ pytestmark = pytest.mark.integration
 
 
 class TestObjectKeyLayout:
-    def test_groups_by_user_scope_document_and_version(self):
-        key = object_key_for("u1", "g1", "d1", 3, "notes.md")
-        assert key == "users/u1/scopes/g1/documents/d1/versions/3/notes.md"
+    def test_groups_by_user_kind_document_and_version(self):
+        key = object_key_for("u1", "code", "d1", 3, "notes.md")
+        assert key == "users/u1/kinds/code/documents/d1/versions/3/notes.md"
 
-    def test_missing_group_falls_back_to_long_term(self):
-        assert "/scopes/long-term/" in object_key_for("u1", None, "d1", 1, "a.md")
+    def test_unknown_kind_falls_back_to_material(self):
+        assert "/kinds/material/" in object_key_for("u1", "notes", "d1", 1, "a.md")
 
     def test_path_traversal_and_control_characters_are_neutralised(self):
         """文件名里的目录分隔符与不可见字符不能改变存储路径层级。"""
-        key = object_key_for("u1", None, "d1", 1, "../../etc/passwd\x00.txt")
-        assert key == "users/u1/scopes/long-term/documents/d1/versions/1/passwd_.txt"
+        key = object_key_for("u1", "material", "d1", 1, "../../etc/passwd\x00.txt")
+        assert key == "users/u1/kinds/material/documents/d1/versions/1/passwd_.txt"
         assert ".." not in key
 
     def test_blank_filename_gets_default(self):
-        assert object_key_for("u1", None, "d1", 1, "").endswith("/document")
+        assert object_key_for("u1", "material", "d1", 1, "").endswith("/document")
 
     def test_long_filename_is_truncated(self):
-        key = object_key_for("u1", None, "d1", 1, "a" * 400 + ".md")
+        key = object_key_for("u1", "material", "d1", 1, "a" * 400 + ".md")
         assert len(key.split("/")[-1]) <= 255
 
 

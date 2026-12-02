@@ -223,32 +223,38 @@ class TestSchemas:
         }
         assert ProblemCreate(**payload).tags == ["dp", "贪心"]
 
-    def test_model_connection_trims_text(self):
-        from app.schemas import ModelConnectionCreate
+    def test_model_config_create_trims_text(self):
+        from app.schemas import ModelConfigCreate
 
-        created = ModelConnectionCreate(name=" conn ", base_url=" https://api.example.com/v1 ", api_key=" sk-1 ")
+        created = ModelConfigCreate(kind="chat", name=" conn ", base_url=" https://api.example.com/v1 ", model_name=" m ", api_key=" sk-1 ")
         assert created.name == "conn"
         assert created.base_url == "https://api.example.com/v1"
+        assert created.model_name == "m"
         assert created.api_key == "sk-1"
 
-    def test_chat_model_context_window_bounds(self):
-        from app.schemas import ChatModelCreate
+    def test_model_config_context_window_bounds(self):
+        from app.schemas import ModelConfigCreate
 
-        assert ChatModelCreate(name="m", context_window_tokens=256).context_window_tokens == 256
+        assert ModelConfigCreate(kind="chat", name="n", base_url="https://x/v1", model_name="m", api_key="k", context_window_tokens=256).context_window_tokens == 256
         with pytest.raises(ValidationError):
-            ChatModelCreate(name="m", context_window_tokens=128)
-
-    def test_embedding_key_must_not_be_blank(self):
-        from app.schemas import EmbeddingConfigUpdate
-
+            ModelConfigCreate(kind="chat", name="n", base_url="https://x/v1", model_name="m", api_key="k", context_window_tokens=128)
         with pytest.raises(ValidationError):
-            EmbeddingConfigUpdate(api_key="   ")
+            ModelConfigCreate(kind="embedding", name="n", base_url="https://x/v1", model_name="m", api_key="k", context_window_tokens=4096)
 
-    def test_reranker_update_requires_base_url_and_model(self):
-        from app.schemas import RerankerConfigUpdate
+    def test_model_config_update_requires_at_least_one_field(self):
+        from app.schemas import ModelConfigUpdate
 
         with pytest.raises(ValidationError):
-            RerankerConfigUpdate(base_url="", model_name="m")
+            ModelConfigUpdate()
+        with pytest.raises(ValidationError):
+            ModelConfigUpdate(name="   ")
+
+    def test_remote_models_request_trims_text(self):
+        from app.schemas import RemoteModelsRequest
+
+        payload = RemoteModelsRequest(base_url=" https://api.example.com/v1 ", api_key=" sk-1 ")
+        assert payload.base_url == "https://api.example.com/v1"
+        assert payload.api_key == "sk-1"
 
     def test_message_response_requires_position(self):
         from app.schemas import MessageResponse

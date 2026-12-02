@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 
 from .config import get_settings
 from .db import session_factory
-from .models import DocumentJob
+from .models import Document, DocumentJob, DocumentVersion, ModelConfig
 
 logger = logging.getLogger(__name__)
 _DISPATCH_LEASE_SECONDS = 30
@@ -73,6 +73,53 @@ async def dispatch_pending_document_jobs(_ctx=None) -> dict[str, int]:
             failed += 1
             logger.exception("document job dispatch failed", extra={"job_id": str(job_id)})
     return {"dispatched": dispatched, "failed": failed}
+
+
+async def resume_waiting_embedding_jobs(_ctx=None) -> int:
+    """Requeue documents that were parked until an embedding card was enabled.
+
+    The model configuration page only changes configuration rows; this worker
+    cron is what converts a newly enabled embedding card into document work.
+    """
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                select(DocumentJob, DocumentVersion)
+                .join(DocumentVersion, DocumentJob.document_version_id == DocumentVersion.id)
+                .join(Document, DocumentVersion.document_id == Document.id)
+                .join(
+                    ModelConfig,
+                    (ModelConfig.user_id == Document.user_id)
+                    & (ModelConfig.kind == "embedding")
+                    & ModelConfig.enabled.is_(True),
+                )
+                .where(
+                    DocumentJob.status == "waiting_embedding",
+                    Document.deleted_at.is_(None),
+                    DocumentVersion.cleanup_pending.is_(False),
+                    DocumentVersion.extension.in_(get_settings().allowed_document_extensions),
+                )
+                .limit(100)
+            )
+        ).all()
+        ids = []
+        for job, version in rows:
+            job.status, job.stage = "queued", "parsing"
+            job.available_at, job.error_message = now, None
+            if version.status != "indexed":
+                version.status = "queued"
+            ids.append(str(job.id))
+        await session.commit()
+
+    dispatched = 0
+    for job_id in ids:
+        try:
+            await dispatch_document_job(job_id)
+            dispatched += 1
+        except Exception:
+            logger.exception("waiting embedding job dispatch failed", extra={"job_id": job_id})
+    return dispatched
 
 
 async def recover_stale_document_jobs(_ctx=None) -> int:

@@ -17,7 +17,7 @@ from sqlalchemy import select, update
 
 from app.chat_runtime import service
 from app.chat_runtime.infrastructure import fenced_cache_save, validate_ephemeral_redis
-from app.models import ChatModel, ChatRun, Conversation, Message, ModelConnection
+from app.models import ChatRun, Conversation, Message, ModelConfig
 from app.schemas import ChatRequest
 
 pytestmark = pytest.mark.integration
@@ -27,23 +27,22 @@ pytestmark = pytest.mark.integration
 # 数据库种子与查询辅助
 # --------------------------------------------------------------------------- #
 async def seed_model(session, user_id):
-    """为指定用户建一条可用的连接与已验证的 chat model。"""
+    """为指定用户建一张已测试并启用的聊天卡片（同一用户复用一张）。"""
+    existing = await session.scalar(select(ModelConfig).where(
+        ModelConfig.user_id == user_id, ModelConfig.kind == "chat", ModelConfig.enabled.is_(True)))
+    if existing:
+        return existing
     suffix = uuid.uuid4().hex[:8]
-    connection = ModelConnection(
+    model = ModelConfig(
         user_id=user_id,
+        kind="chat",
         name=f"conn-{suffix}",
         base_url="http://127.0.0.1:9/v1",
+        model_name=f"model-{suffix}",
         api_key_ciphertext="ciphertext",
         api_key_nonce="nonce",
-        status="active",
-    )
-    session.add(connection)
-    await session.flush()
-    model = ChatModel(
-        connection_id=connection.id,
-        name=f"model-{suffix}",
+        enabled=True,
         status="verified",
-        capabilities={"chat": "verified", "tool_calling": "verified", "tool_result": "verified"},
         context_window_tokens=8000,
     )
     session.add(model)
@@ -52,13 +51,8 @@ async def seed_model(session, user_id):
 
 
 async def seed_conversation(session, user_id, model=None):
-    """建一个会话，可选绑定已就绪的 chat model。"""
-    conversation = Conversation(
-        user_id=user_id,
-        title="运行测试会话",
-        mode="normal",
-        selected_chat_model_id=model.id if model else None,
-    )
+    """建一个会话；聊天卡片由当前启用状态决定，不再挂在会话上。"""
+    conversation = Conversation(user_id=user_id, title="运行测试会话", mode="normal")
     session.add(conversation)
     await session.commit()
     return conversation
@@ -75,8 +69,6 @@ async def seed_run(
     finished_at=None,
     active_ms=0,
     model_calls=0,
-    tool_calls=0,
-    tool_rounds=0,
 ):
     """建一套独立会话 + 两条消息 + 一条 run，返回所有对象。"""
     model = await seed_model(session, user.id)
@@ -94,7 +86,6 @@ async def seed_run(
         conversation_id=conversation.id,
         message_id=assistant.id,
         user_message_id=user_message.id,
-        chat_model_id=model.id,
         status=status,
         owner=owner,
         locked_at=locked_at,
@@ -102,8 +93,6 @@ async def seed_run(
         finished_at=finished_at,
         active_ms=active_ms,
         model_calls=model_calls,
-        tool_calls=tool_calls,
-        tool_rounds=tool_rounds,
         event_sequence=0,
     )
     session.add(run)
@@ -267,15 +256,6 @@ async def test_validate_ephemeral_redis_rejects_unverifiable_config():
         await validate_ephemeral_redis(ConfigRedis(error=RuntimeError("unknown command CONFIG")))
 
 
-def test_tools_allowed_requires_both_tool_probes():
-    """工具准入要求 tool_calling 与 tool_result 同时 verified。"""
-    assert service.tools_allowed({"tool_calling": "verified", "tool_result": "verified"})
-    assert not service.tools_allowed({"tool_calling": "verified"})
-    assert not service.tools_allowed({"tool_calling": "verified", "tool_result": "failed"})
-    assert not service.tools_allowed({})
-    assert not service.tools_allowed(None)
-
-
 # --------------------------------------------------------------------------- #
 # 栅栏写入
 # --------------------------------------------------------------------------- #
@@ -341,11 +321,7 @@ async def test_start_run_creates_queued_run_and_messages(session, user, runtime)
     assert messages[0].content == "请解释动态规划"
     assert messages[1].status == "generating"
     assert messages[1].id == run.message_id
-    assert messages[1].chat_model_id == model.id
-    assert messages[1].model_name_snapshot == model.name
-
-    refreshed = await refetch(session, Conversation, conversation.id)
-    assert refreshed.selected_chat_model_id == model.id
+    assert messages[1].model_name_snapshot == model.model_name
 
     assert [job[0] for job in runtime.queue.jobs] == ["process_chat_run"]
     assert runtime.queue.jobs[0][1] == (str(run.id),)
@@ -374,7 +350,7 @@ async def test_start_run_requires_configured_chat_model(session, user, runtime):
         )
 
     assert error.value.status_code == 409
-    assert "configure" in error.value.detail
+    assert "启用" in error.value.detail
 
 
 async def test_start_run_rejects_invalid_acm_context(session, user, runtime):
@@ -557,15 +533,9 @@ async def test_current_counts_requires_live_owner(session, user):
         status="running",
         owner=owner,
         model_calls=1,
-        tool_calls=2,
-        tool_rounds=1,
     )
 
-    assert await service.current_counts(seeded.run.id, owner) == {
-        "model_calls": 1,
-        "tool_calls": 2,
-        "tool_rounds": 1,
-    }
+    assert await service.current_counts(seeded.run.id, owner) == {"model_calls": 1}
     with pytest.raises(asyncio.CancelledError):
         await service.current_counts(seeded.run.id, uuid.uuid4())
 

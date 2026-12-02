@@ -34,7 +34,6 @@ class User(Base):
     nickname: Mapped[str] = mapped_column(String(80))
     avatar_url: Mapped[str | None] = mapped_column(String(500))
     auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
-    default_chat_model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     def __init__(self, **kwargs):
@@ -56,7 +55,6 @@ class Conversation(Base):
     title: Mapped[str] = mapped_column(String(200), default="新对话")
     mode: Mapped[str] = mapped_column(String(30), default="normal")
     pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
-    selected_chat_model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -70,8 +68,7 @@ class Message(Base):
     content: Mapped[str] = mapped_column(String)
     status: Mapped[str] = mapped_column(String(20), default="completed")
     retrieved_chunk_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list, server_default=text("'[]'"))
-    model: Mapped[str | None] = mapped_column(String(100))
-    chat_model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    model: Mapped[str | None] = mapped_column(String(200))
     model_name_snapshot: Mapped[str | None] = mapped_column(String(200))
     duration_ms: Mapped[int | None] = mapped_column()
     problem_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("problems.id", ondelete="SET NULL"), index=True)
@@ -104,30 +101,19 @@ class Problem(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
-class KnowledgeGroup(Base):
-    __tablename__ = "knowledge_groups"
-    __table_args__ = (Index("ix_knowledge_groups_user_id", "user_id"),)
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    description: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+KNOWLEDGE_KINDS = ("material", "code")
 
 
 class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
-        Index("ix_documents_user_group_updated", "user_id", "group_id", "updated_at"),
-        Index("ix_documents_user_scope_updated", "user_id", "scope", "updated_at"),
+        Index("ix_documents_user_kind_updated", "user_id", "kind", "updated_at"),
         Index("ix_documents_user_id", "user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    group_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("knowledge_groups.id", ondelete="SET NULL"), nullable=True)
-    scope: Mapped[str] = mapped_column(String(20), nullable=False, default="long_term", server_default="long_term")
+    kind: Mapped[str] = mapped_column(String(20), nullable=False, default="material", server_default="material")
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
     current_version_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
@@ -209,16 +195,40 @@ class Citation(Base):
     chunk_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True)
     chunk_id_snapshot: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     document_id_snapshot: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    group_name_snapshot: Mapped[str | None] = mapped_column(String(100))
+    document_kind_snapshot: Mapped[str | None] = mapped_column(String(20))
     quote: Mapped[str] = mapped_column(Text, nullable=False)
     score: Mapped[float] = mapped_column(Float, nullable=False, default=0)
     rank: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     locator: Mapped[dict] = mapped_column(JSON, default=dict)
     is_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     validation_error: Mapped[str | None] = mapped_column(String(120))
-    source_scope: Mapped[str] = mapped_column(String(20), nullable=False, default="long_term", server_default="long_term")
     document_title_snapshot: Mapped[str | None] = mapped_column(String(200))
     original_filename_snapshot: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MessageSource(Base):
+    """Documents that a single assistant answer actually read.
+
+    Rows are snapshots: the document may be deleted later, and the conversation
+    file panel must keep showing what was involved. No foreign key is declared
+    for ``document_id`` on purpose.
+    """
+
+    __tablename__ = "message_sources"
+    __table_args__ = (
+        Index("ix_message_sources_message_id", "message_id"),
+        Index("uq_message_sources_message_document", "message_id", "document_id", "kind", unique=True),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
+    document_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    title_snapshot: Mapped[str | None] = mapped_column(String(200))
+    filename_snapshot: Mapped[str | None] = mapped_column(String(255))
+    cited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    best_score: Mapped[float] = mapped_column(Float, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -254,39 +264,6 @@ class DocumentJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class ModelConnection(Base):
-    __tablename__ = "model_connections"
-    __table_args__ = (Index("ix_model_connections_user_updated", "user_id", "updated_at"),)
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    base_url: Mapped[str] = mapped_column(Text, nullable=False)
-    api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
-    api_key_nonce: Mapped[str] = mapped_column(String(100), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active", server_default="active")
-    last_error: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
-
-class ChatModel(Base):
-    __tablename__ = "chat_models"
-    __table_args__ = (Index("ix_chat_models_connection_status", "connection_id", "status"),)
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    connection_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("model_connections.id", ondelete="CASCADE"), nullable=False)
-    name: Mapped[str] = mapped_column(String(200), nullable=False)
-    source: Mapped[str] = mapped_column(String(20), nullable=False, default="manual")
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
-    verification_error: Mapped[str | None] = mapped_column(Text)
-    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    capabilities: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
-    context_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
-
 class ChatRun(Base):
     __tablename__ = "chat_runs"
     __table_args__ = (
@@ -299,7 +276,6 @@ class ChatRun(Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
     message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
     user_message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
-    chat_model_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_models.id", ondelete="CASCADE"), nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="queued")
     owner: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -307,40 +283,29 @@ class ChatRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     context_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     model_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    tool_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    tool_rounds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     active_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     event_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_code: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
-class EmbeddingConfig(Base):
-    __tablename__ = "embedding_configs"
-    __table_args__ = (Index("ix_embedding_configs_user_id", "user_id", unique=True),)
+class ModelConfig(Base):
+    __tablename__ = "model_configs"
+    __table_args__ = (
+        Index("ix_model_configs_user_kind", "user_id", "kind"),
+        Index("uq_model_configs_enabled_kind", "user_id", "kind", unique=True, postgresql_where=text("enabled")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
-    api_key_nonce: Mapped[str] = mapped_column(String(100), nullable=False)
-    model_name: Mapped[str] = mapped_column(String(120), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
-    verification_error: Mapped[str | None] = mapped_column(Text)
-    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
-
-class RerankerConfig(Base):
-    __tablename__ = "reranker_configs"
-    __table_args__ = (Index("ix_reranker_configs_user_id", "user_id", unique=True),)
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
     base_url: Mapped[str] = mapped_column(Text, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(200), nullable=False)
     api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
     api_key_nonce: Mapped[str] = mapped_column(String(100), nullable=False)
-    model_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    context_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
     verification_error: Mapped[str | None] = mapped_column(Text)
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

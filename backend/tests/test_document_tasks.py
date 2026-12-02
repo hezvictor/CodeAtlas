@@ -13,7 +13,7 @@ from app.models import (
     DocumentChunk,
     DocumentJob,
     DocumentVersion,
-    EmbeddingConfig,
+    ModelConfig,
     RefreshToken,
     User,
 )
@@ -50,16 +50,20 @@ async def _seed_document(session, *, content: bytes = b"# Title\n\nhello world",
     if with_embedding_config:
         encrypted = encrypt_secret("sk-embedding-key")
         session.add(
-            EmbeddingConfig(
+            ModelConfig(
                 user_id=user.id,
+                kind="embedding",
+                name="embedding",
+                base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                model_name="text-embedding-v3",
                 api_key_ciphertext=encrypted.ciphertext,
                 api_key_nonce=encrypted.nonce,
-                model_name="text-embedding-v3",
+                enabled=True,
                 status="verified",
             )
         )
 
-    document = Document(user_id=user.id, title="doc", filename="a.md", scope="long_term")
+    document = Document(user_id=user.id, title="doc", filename="a.md", kind="material")
     session.add(document)
     await session.flush()
 

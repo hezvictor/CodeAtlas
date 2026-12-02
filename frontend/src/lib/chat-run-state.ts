@@ -1,10 +1,9 @@
-import type { Citation, RetrievalStatus } from "../components/CitationPanel";
+import type { Citation, RetrievalStatus, RetrievalSummary } from "./chat/types";
 import { reduceAgentEvent, runErrorMessage, type AgentStep } from "./agent-events";
 
 export type StreamPayload = {
   sequence?: number;
   step_id?: string;
-  tool?: string;
   count?: number;
   code?: string;
   message_id?: string;
@@ -13,6 +12,11 @@ export type StreamPayload = {
   status?: string;
   items?: Citation[];
   message?: string;
+  materials?: RetrievalSummary["materials"];
+  code_pool?: RetrievalSummary["code"];
+  reranked?: boolean;
+  fallback?: string;
+  elapsed_ms?: number;
 };
 
 export type RunView = {
@@ -23,6 +27,7 @@ export type RunView = {
   snapshotSequence: number;
   steps: AgentStep[];
   retrievalStatus: RetrievalStatus;
+  retrieval: RetrievalSummary | null;
   citations: Citation[];
   disconnected: boolean;
 };
@@ -30,7 +35,7 @@ export type RunView = {
 export function emptyRunView(): RunView {
   return {
     runId: "", status: "", answer: "", snapshotSequence: 0,
-    steps: [], retrievalStatus: "not_requested", citations: [], disconnected: false,
+    steps: [], retrievalStatus: "not_requested", retrieval: null, citations: [], disconnected: false,
   };
 }
 
@@ -81,6 +86,14 @@ export function reduceRunFrame(state: RunView, event: string, data: StreamPayloa
     next.status = "running";
   } else if (event === "retrieval.completed") {
     next.retrievalStatus = (data.status || "ok") as RetrievalStatus;
+    next.retrieval = {
+      status: next.retrievalStatus,
+      materials: data.materials,
+      code: data.code_pool,
+      reranked: data.reranked,
+      fallback: data.fallback,
+      elapsed_ms: data.elapsed_ms,
+    };
   } else if (event === "message.final") {
     next.answer = data.content || state.answer;
   } else if (event === "citations.validated") {

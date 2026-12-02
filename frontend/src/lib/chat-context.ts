@@ -1,5 +1,6 @@
-﻿export type ChatMode = "normal" | "acm_analysis" | "acm_solution";
-export type SolutionLanguage = "cpp" | "java" | "python";
+import type { ChatMode, SolutionLanguage } from "./chat/types";
+
+export type { ChatMode, SolutionLanguage } from "./chat/types";
 
 export type ConversationContext = {
   mode: ChatMode;

@@ -43,25 +43,26 @@ test("行内代码渲染为 message-inline-code，不与代码块混淆", () => 
   assert.match(html, /<p>使用 <code class="message-inline-code">std::sort<\/code> 排序<\/p>/);
 });
 
-test("没有语言标记的围栏代码被误判为行内代码（渲染缺陷，见报告）", () => {
+test("没有语言标记的围栏代码仍渲染为代码块", () => {
   const html = render("```\nplain fence\n```");
-  assert.match(html, /<code class="message-inline-code">plain fence/);
-  assert.doesNotMatch(html, /message-code-block/, "缺少 language 时不走代码块分支");
+  assert.match(html, /message-code-block/);
+  assert.match(html, /plain fence/);
+  assert.match(html, /<span>text<\/span>/, "缺少 language 时回落到 text");
 });
 
 test("引用标记被替换为可点击的编号锚点", () => {
   const html = render("结论见 [cite:chunk-123]，补充见 [cite:chunk-456]。");
 
-  assert.match(html, /<a href="#citation-1" class="message-citation">1<\/a>/);
-  assert.match(html, /<a href="#citation-2" class="message-citation">2<\/a>/);
+  assert.match(html, /<a href="#cite-chunk-123" class="message-citation">1<\/a>/);
+  assert.match(html, /<a href="#cite-chunk-456" class="message-citation">2<\/a>/);
   assert.doesNotMatch(html, /\[cite:/);
 });
 
 test("外部链接加 target=_blank 与 rel=noreferrer，内部锚点不加", () => {
-  const html = render("[参考](https://example.com/doc) 与 [锚点](#citation-2)");
+  const html = render("[参考](https://example.com/doc) 与 [锚点](#cite-chunk-456)");
 
   assert.match(html, /<a href="https:\/\/example.com\/doc" target="_blank" rel="noreferrer">参考<\/a>/);
-  assert.match(html, /<a href="#citation-2" class="message-citation">锚点<\/a>/);
+  assert.match(html, /<a href="#cite-chunk-456" class="message-citation">锚点<\/a>/);
 });
 
 test("响应里的原始 HTML 被转义，不会执行脚本", () => {

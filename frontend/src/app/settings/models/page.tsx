@@ -1,262 +1,221 @@
 ﻿"use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Navbar from "../../../components/Navbar";
 import { API, apiFetch, getToken } from "../../../lib/auth";
-import { filterModels } from "./model-list";
-import { rerankerPayload } from "./reranker-payload";
-import { capabilityLabel, modelIsChatReady } from "../../../lib/agent-events";
-
-type Connection = { id: string; name: string; base_url: string; status: string; last_error?: string | null };
-type Model = { id: string; connection_id: string; name: string; source: string; status: string; capabilities?: Record<string, string>; verification_error?: string | null; is_default?: boolean };
-type Embedding = { model_name: string; status: string; verification_error?: string | null; configured: boolean; source: string };
-type Reranker = { base_url?: string | null; model_name: string; status: string; verification_error?: string | null; configured: boolean; source: string };
+import ModelConfigDialog from "./ModelConfigDialog";
+import {
+  canEnable,
+  configsOfKind,
+  enabledConfig,
+  enabledSummary,
+  formatContextWindow,
+  formatTestedAt,
+  MODEL_KINDS,
+  ModelConfig,
+  ModelKind,
+  statusLabel,
+  statusTone,
+} from "./model-config";
+import { EditIcon, KindIcon, PlusIcon, TestIcon, TrashIcon } from "./icons";
 
 async function responseJson<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.message || body.detail || "请求失败");
+  if (!response.ok) {
+    const detail = body.detail || body.message;
+    throw new Error(typeof detail === "string" ? detail : detail?.message || "请求失败");
+  }
   return body as T;
 }
 
+type DialogState = { kind: ModelKind; editing: ModelConfig | null } | null;
+
 export default function ModelSettingsPage() {
   const [token, setToken] = useState("");
-  const [connections, setConnections] = useState<Connection[]>([]);
-  const [models, setModels] = useState<Model[]>([]);
-  const [embedding, setEmbedding] = useState<Embedding | null>(null);
-  const [reranker, setReranker] = useState<Reranker | null>(null);
-  const [rerankerBaseUrl, setRerankerBaseUrl] = useState("");
-  const [rerankerKey, setRerankerKey] = useState("");
-  const [rerankerModel, setRerankerModel] = useState("");
-  const [name, setName] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [modelNames, setModelNames] = useState<Record<string, string>>({});
-  const [modelListOpen, setModelListOpen] = useState<Record<string, boolean>>({});
-  const [modelSearches, setModelSearches] = useState<Record<string, string>>({});
+  const [configs, setConfigs] = useState<ModelConfig[]>([]);
+  const [tab, setTab] = useState<ModelKind>("chat");
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState("");
+  const [testingId, setTestingId] = useState("");
+  const [dialog, setDialog] = useState<DialogState>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ModelConfig | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const [testingModel, setTestingModel] = useState<string | null>(null);
-  const headers = () => ({ Authorization: `Bearer ${token}`, "Content-Type": "application/json" });
 
   const load = useCallback(async () => {
-    const requestHeaders = { Authorization: `Bearer ${getToken()}`, "Content-Type": "application/json" };
-    const [connectionsResponse, embeddingResponse, rerankerResponse] = await Promise.all([
-      apiFetch(`${API}/model-connections`, { headers: requestHeaders }),
-      apiFetch(`${API}/model-connections/embedding-config`, { headers: requestHeaders }),
-      apiFetch(`${API}/model-connections/reranker-config`, { headers: requestHeaders }),
-    ]);
-    const connectionRows = await responseJson<Connection[]>(connectionsResponse);
-    const modelRows = await Promise.all(connectionRows.map(async connection => responseJson<Model[]>(
-      await apiFetch(`${API}/model-connections/${connection.id}/models`, { headers: requestHeaders }),
-    )));
-    setConnections(connectionRows);
-    setModels(modelRows.flat());
-    setEmbedding(await responseJson<Embedding>(embeddingResponse));
-    const rerankerConfig = await responseJson<Reranker>(rerankerResponse);
-    setReranker(rerankerConfig); setRerankerBaseUrl(rerankerConfig.base_url || ""); setRerankerModel(rerankerConfig.model_name || "");
+    const access = getToken();
+    setToken(access);
+    if (!access) { setLoading(false); return; }
+    const rows = await responseJson<ModelConfig[]>(await apiFetch(`${API}/model-configs`, { headers: { Authorization: `Bearer ${access}` }, cache: "no-store" }));
+    setConfigs(rows);
+    setError("");
   }, []);
 
   useEffect(() => {
-    const value = getToken();
-    setToken(value);
-    if (value) load().catch(() => setError("模型配置加载失败"));
+    setLoading(true);
+    load().catch(caught => setError(caught instanceof Error ? caught.message : "模型配置加载失败")).finally(() => setLoading(false));
   }, [load]);
 
-  function resetConnectionForm() { setEditingId(null); setName(""); setBaseUrl(""); setApiKey(""); }
+  useEffect(() => {
+    const refresh = () => { if (document.visibilityState === "visible" && getToken()) load().catch(() => undefined); };
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => { document.removeEventListener("visibilitychange", refresh); window.removeEventListener("focus", refresh); };
+  }, [load]);
 
-  async function saveConnection(event: FormEvent) {
-    event.preventDefault(); setError(""); setMessage("");
+  const currentConfigs = useMemo(() => configsOfKind(configs, tab), [configs, tab]);
+  const currentEnabled = useMemo(() => enabledConfig(configs, tab), [configs, tab]);
+
+  async function toggle(config: ModelConfig) {
+    if (busyId) return;
+    setBusyId(config.id); setError(""); setMessage("");
     try {
-      const payload: Record<string, string> = { name, base_url: baseUrl };
-      if (apiKey) payload.api_key = apiKey;
-      if (!editingId && !apiKey) throw new Error("请输入 API Key");
-      const response = await apiFetch(editingId ? `${API}/model-connections/${editingId}` : `${API}/model-connections`, { method: editingId ? "PATCH" : "POST", headers: headers(), body: JSON.stringify(payload) });
-      await responseJson<Connection>(response);
-      setMessage(editingId ? "连接已更新，模型需要重新验证" : "连接已保存");
-      resetConnectionForm(); await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "连接保存失败"); }
-  }
-
-  function editConnection(connection: Connection) { setEditingId(connection.id); setName(connection.name); setBaseUrl(connection.base_url); setApiKey(""); setError(""); setMessage(""); }
-
-  async function deleteConnection(connection: Connection) {
-    if (!window.confirm(`删除连接“${connection.name}”及其模型配置吗？`)) return;
-    try {
-      await responseJson<void>(await apiFetch(`${API}/model-connections/${connection.id}`, { method: "DELETE", headers: headers() }));
-      if (editingId === connection.id) resetConnectionForm();
-      setMessage("连接已删除"); await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "删除连接失败"); }
-  }
-
-  async function discover(connectionId: string) {
-    try {
-      const data = await responseJson<{ error?: string | null }>(await apiFetch(`${API}/model-connections/${connectionId}/discover-models`, { method: "POST", headers: headers() }));
-      setMessage(data.error || "模型列表已更新");
-      setModelListOpen(current => ({ ...current, [connectionId]: false }));
-      setModelSearches(current => ({ ...current, [connectionId]: "" }));
+      await responseJson<ModelConfig>(await apiFetch(`${API}/model-configs/${config.id}/${config.enabled ? "disable" : "enable"}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${getToken()}`, "Content-Type": "application/json" },
+      }));
       await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "模型发现失败"); }
+      setMessage(config.enabled ? `已停用「${config.name}」` : `已启用「${config.name}」，同类型的其他卡片已自动停用`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "切换启用状态失败");
+    } finally { setBusyId(""); }
   }
 
-  async function addModel(connectionId: string) {
-    const value = (modelNames[connectionId] || "").trim(); if (!value) return;
+  async function test(config: ModelConfig) {
+    if (testingId) return;
+    setTestingId(config.id); setError(""); setMessage(`正在测试「${config.name}」，只请求 GET /models…`);
     try {
-      await responseJson<Model>(await apiFetch(`${API}/model-connections/${connectionId}/models`, { method: "POST", headers: headers(), body: JSON.stringify({ name: value }) }));
-      setModelNames(current => ({ ...current, [connectionId]: "" })); await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "添加模型失败"); }
+      const updated = await responseJson<ModelConfig>(await apiFetch(`${API}/model-configs/${config.id}/test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${getToken()}`, "Content-Type": "application/json" },
+      }));
+      setConfigs(items => items.map(item => item.id === updated.id ? updated : item));
+      setMessage(updated.status === "verified" ? "连接成功，可以启用这张卡片"
+        : updated.status === "unsupported" ? "服务商不支持 GET /models；无法自动验证，但仍可启用"
+        : updated.verification_error || "连接失败，请检查 Base URL 和 API Key");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "测试连接失败");
+    } finally { setTestingId(""); }
   }
 
-  async function testModel(connectionId: string, modelId: string) {
-    if (testingModel) return;
-    setTestingModel(modelId); setError("");
-    setMessage("正在检测聊天与工具能力（最多 3 次测试请求），会产生少量模型费用。");
+  async function remove(config: ModelConfig) {
+    setBusyId(config.id); setError(""); setMessage("");
     try {
-      const data = await responseJson<Model>(await apiFetch(`${API}/model-connections/${connectionId}/models/${modelId}/test`, { method: "POST", headers: headers() }));
-      setMessage(capabilityLabel(data)); await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "模型测试失败"); }
-    finally { setTestingModel(null); }
+      await responseJson<void>(await apiFetch(`${API}/model-configs/${config.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${getToken()}` },
+      }));
+      if (dialog?.editing?.id === config.id) setDialog(null);
+      await load();
+      setMessage("卡片已删除");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "删除卡片失败");
+    } finally { setBusyId(""); setDeleteTarget(null); }
   }
 
-  async function setDefaultModel(connectionId: string, modelId: string) {
-    try {
-      await responseJson<Model>(await apiFetch(`${API}/model-connections/${connectionId}/models/${modelId}/default`, { method: "PATCH", headers: headers() }));
-      setMessage("已设为默认聊天模型"); await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "设置默认模型失败"); }
-  }
+  if (!token) return <><Navbar /><main className="workspace"><h1 className="page-title">请先登录</h1><p className="sub">登录后才能管理模型配置。</p></main></>;
 
-  async function saveEmbedding(event: FormEvent) {
-    event.preventDefault(); const key = String(new FormData(event.currentTarget as HTMLFormElement).get("api_key") || "");
-    try {
-      await responseJson<Embedding>(await apiFetch(`${API}/model-connections/embedding-config`, { method: "PATCH", headers: headers(), body: JSON.stringify({ api_key: key }) }));
-      setMessage("Embedding Key 已保存，请完成测试后启用知识库检索"); await load();
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "Embedding 配置失败"); }
-  }
-
-  async function testEmbedding() {
-    try {
-      const data = await responseJson<Embedding>(await apiFetch(`${API}/model-connections/embedding-config/test`, { method: "POST", headers: headers() }));
-      setEmbedding(data); setMessage(data.status === "verified" ? "Embedding 连接成功，待处理文件将开始索引" : data.verification_error || "Embedding 测试失败");
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "Embedding 测试失败"); }
-  }
-
-  async function saveReranker(event: FormEvent) {
-    event.preventDefault();
-    try {
-      const data = await responseJson<Reranker>(await apiFetch(`${API}/model-connections/reranker-config`, { method: "PATCH", headers: headers(), body: JSON.stringify(rerankerPayload(rerankerBaseUrl, rerankerModel, rerankerKey)) }));
-      setReranker(data); setRerankerKey(""); setMessage("Reranker 已保存，请测试连接后启用");
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "Reranker 配置失败"); }
-  }
-
-  async function testReranker() {
-    try {
-      const data = await responseJson<Reranker>(await apiFetch(`${API}/model-connections/reranker-config/test`, { method: "POST", headers: headers() }));
-      setReranker(data); setMessage(data.status === "verified" ? "Reranker 连接成功" : data.verification_error || "Reranker 测试失败");
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "Reranker 测试失败"); }
-  }
-
-  if (!token) return <><Navbar /><main className="workspace"><h1 className="page-title">请先登录</h1></main></>;
   return <>
     <Navbar />
     <main className="workspace model-settings-page">
       <div className="eyebrow">MODEL SETTINGS</div>
-      <h1 className="page-title">模型配置</h1>
-      <p className="sub">聊天页面仅显示连接检测成功的模型。修改地址或 Key 后需重新检测。检测会验证普通聊天，并尝试一次工具调用以确认能否参与知识库补查。</p>
-      <section className="panel profile-form">
-        <h3>{editingId ? "编辑模型连接" : "添加模型连接"}</h3>
-        <form className="model-connection-form" onSubmit={saveConnection}>
-          <label className="model-connection-field">
-            <span>连接名称</span>
-            <input value={name} onChange={event => setName(event.target.value)} placeholder="例如 OpenRouter" required />
-          </label>
-          <label className="model-connection-field">
-            <span>Base URL</span>
-            <input value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" required />
-          </label>
-          <label className="model-connection-field">
-            <span>API Key</span>
-            <input value={apiKey} onChange={event => setApiKey(event.target.value)} type="password" autoComplete="new-password" placeholder={editingId ? "留空则保持原 Key" : "API Key"} required={!editingId} />
-          </label>
-          <button className="pill fill">{editingId ? "保存修改" : "保存连接"}</button>
-          {editingId ? <button className="pill" type="button" onClick={resetConnectionForm}>取消编辑</button> : null}
-        </form>
-      </section>
-      <section className="panel profile-form">
-        <h3>知识库 Reranker（可选）</h3>
-        <p className="muted">保存后请测试连接，只有测试成功才参与检索；未配置或调用失败时自动回退到 RRF。当前来源：{reranker?.source === "project" ? "项目默认" : "用户覆盖"}。</p>
-        <form onSubmit={saveReranker} className="model-connection-form">
-          <input value={rerankerBaseUrl} onChange={event => setRerankerBaseUrl(event.target.value)} placeholder="Reranker Base URL，例如 https://api.example.com/v1" required />
-          <input value={rerankerModel} onChange={event => setRerankerModel(event.target.value)} placeholder="Reranker 模型名" required />
-          <input value={rerankerKey} onChange={event => setRerankerKey(event.target.value)} type="password" autoComplete="new-password" placeholder={reranker?.source === "user" ? "留空则保持原 Key" : "API Key"} required={reranker?.source !== "user"} />
-          <button className="pill fill">保存 Reranker</button>
-        </form>
-        {reranker?.configured && reranker.source === "user" ? <button className="pill" type="button" onClick={testReranker}>测试 Reranker 连接</button> : null}
-        <small className="muted">状态：{reranker?.status || "未配置"}</small>
-      </section>
-      {connections.map(connection => {
-        const connectionModels = models.filter(model => model.connection_id === connection.id);
-        const isModelListOpen = modelListOpen[connection.id] || false;
-        const search = modelSearches[connection.id] || "";
-        const visibleModels = filterModels(connectionModels, search);
-        const modelSummary = connectionModels.slice(0, 2).map(model => model.name).join(" · ");
-        const listId = `model-list-${connection.id}`;
+      <div className="model-settings-hero">
+        <div>
+          <h1 className="page-title">模型配置</h1>
+          <p className="sub">每张卡片是一组独立的 Base URL、API Key 和模型名称。聊天、知识库索引和重排只读取当前启用的卡片；同一类型同时只能启用一张。</p>
+        </div>
+        <button className="pill fill model-new-button" type="button" onClick={() => setDialog({ kind: tab, editing: null })}><PlusIcon /> 新建卡片</button>
+      </div>
 
-        return <section className="panel model-connection-card" key={connection.id}>
-          <div className="model-connection-head">
-            <div><h3>{connection.name}</h3><small>{connection.base_url} · key 已加密保存</small></div>
-            <div>
-              <button className="icon-button" type="button" onClick={() => editConnection(connection)}>编辑</button>
-              <button className="icon-button" type="button" onClick={() => deleteConnection(connection)}>删除</button>
-              <button className="pill" type="button" onClick={() => discover(connection.id)}>发现模型</button>
-            </div>
+      <div className="model-tabs" role="tablist" aria-label="模型类型">
+        {MODEL_KINDS.map(kind => {
+          const items = configsOfKind(configs, kind.id);
+          return <button
+            key={kind.id}
+            className={`model-tab ${tab === kind.id ? "active" : ""}`}
+            role="tab"
+            aria-selected={tab === kind.id}
+            type="button"
+            onClick={() => setTab(kind.id)}
+          >
+            <span className={`model-tab-icon ${kind.id}`}><KindIcon kind={kind.id} /></span>
+            <span className="model-tab-text"><b>{kind.label}</b><small>{items.length} 张卡片{items.some(item => item.enabled) ? " · 使用中" : ""}</small></span>
+          </button>;
+        })}
+      </div>
+
+      <section className="model-section" aria-live="polite">
+        <div className="model-section-head">
+          <div>
+            <h2>{MODEL_KINDS.find(kind => kind.id === tab)?.label}</h2>
+            <p>{MODEL_KINDS.find(kind => kind.id === tab)?.description}</p>
           </div>
-          <div className="model-list">
-            <button
-              aria-controls={listId}
-              aria-expanded={isModelListOpen}
-              className="model-list-toggle"
-              type="button"
-              onClick={() => setModelListOpen(current => ({ ...current, [connection.id]: !isModelListOpen }))}
-            >
-              <span className="model-list-summary">
-                <span>已配置 <b>{connectionModels.length}</b> 个模型</span>
-                {connectionModels.length ? <span className="model-list-names">{modelSummary}{connectionModels.length > 2 ? " 等" : ""}</span> : null}
-              </span>
-              <span className="model-list-toggle-action">{isModelListOpen ? "收起详情" : "查看模型详情"}</span>
-            </button>
-            {isModelListOpen ? <div className="model-list-content" id={listId}>
-              <label className="model-list-search">
-                <span>搜索模型</span>
-                <input
-                  value={search}
-                  onChange={event => setModelSearches(current => ({ ...current, [connection.id]: event.target.value }))}
-                  placeholder="按模型名称筛选"
-                  type="search"
-                />
-              </label>
-              {visibleModels.length ? <div className="model-list-scroll">
-                {visibleModels.map(model => <div className="model-row" key={model.id}>
-                  <span>{model.name}{model.is_default ? "（默认）" : ""}</span>
-                  <span className={`model-status ${model.status}`} title={model.verification_error || undefined}>{capabilityLabel(model)}</span>
-                  <button className="icon-button" type="button" disabled={Boolean(testingModel)} onClick={() => testModel(connection.id, model.id)}>{testingModel === model.id ? "检测中…" : "检测连接"}</button>
-                  {modelIsChatReady(model) && !model.is_default ? <button className="icon-button" type="button" onClick={() => setDefaultModel(connection.id, model.id)}>设为默认</button> : null}
-                </div>)}
-              </div> : <p className="model-list-empty">{connectionModels.length ? "没有匹配的模型" : "尚未添加模型，可点击发现模型或手动添加。"}</p>}
-            </div> : null}
+          <span className={`model-enabled-summary ${currentEnabled ? "on" : ""}`}>{enabledSummary(configs, tab)}</span>
+        </div>
+
+        {loading ? <div className="panel model-empty">正在读取模型配置…</div>
+          : currentConfigs.length === 0 ? <div className="panel model-empty">
+            <strong>还没有{tab === "chat" ? "聊天" : tab === "embedding" ? " Embedding" : " Reranker"}卡片</strong>
+            <p>新建一张卡片，填写 Base URL、API Key 和模型名称，测试连接后即可启用。</p>
+            <button className="pill fill" type="button" onClick={() => setDialog({ kind: tab, editing: null })}><PlusIcon /> 新建卡片</button>
           </div>
-          <div className="model-add-row">
-            <input value={modelNames[connection.id] || ""} onChange={event => setModelNames(current => ({ ...current, [connection.id]: event.target.value }))} placeholder="手动添加模型名称" />
-            <button className="pill" type="button" onClick={() => addModel(connection.id)}>添加</button>
-          </div>
-        </section>;
-      })}
-      <section className="panel profile-form">
-        <h3>知识库 Embedding</h3>
-        <p className="muted">当前模型为 {embedding?.model_name || "text-embedding-v3"}。凭证只能在本页配置，项目不提供默认 Key；未测试通过前不会建立索引。</p>
-        <form onSubmit={saveEmbedding}><input name="api_key" type="password" autoComplete="new-password" placeholder="百炼 API Key" required /><button className="pill fill">保存 Embedding Key</button></form>
-        {embedding?.configured ? <button className="pill" type="button" onClick={testEmbedding}>测试 Embedding 连接</button> : null}
-        <small className="muted">状态：{!embedding || embedding.status === "unconfigured" ? "未配置" : embedding.status}</small>
+          : <div className="model-card-list">
+            {currentConfigs.map(config => {
+              const busy = busyId === config.id;
+              const testing = testingId === config.id;
+              const enableDisabled = !config.enabled && !canEnable(config.status);
+              return <article className={`model-card ${config.enabled ? "enabled" : ""}`} key={config.id}>
+                <div className={`model-card-icon ${config.kind}`}><KindIcon kind={config.kind} /></div>
+                <div className="model-card-body">
+                  <div className="model-card-title">
+                    <strong>{config.name}</strong>
+                    {config.enabled ? <span className="model-in-use">使用中</span> : null}
+                    <span className={`model-status ${statusTone(config.status)}`}>{statusLabel(config.status)}</span>
+                  </div>
+                  <div className="model-card-meta">
+                    <span className="model-pill">{config.model_name}</span>
+                    {config.context_window_tokens ? <span>{formatContextWindow(config.context_window_tokens)}</span> : null}
+                    <span>{config.has_api_key ? "Key 已保存" : "未保存 Key"}</span>
+                  </div>
+                  <a className="model-card-url" href={config.base_url} target="_blank" rel="noreferrer">{config.base_url}</a>
+                  {config.verification_error ? <p className="model-card-error">{config.verification_error}</p> : null}
+                  <small className="model-card-tested">{formatTestedAt(config.last_tested_at)}</small>
+                </div>
+                <div className="model-card-actions">
+                  <button
+                    className={`model-enable ${config.enabled ? "on" : ""}`}
+                    type="button"
+                    disabled={busy || enableDisabled}
+                    title={enableDisabled ? "请先测试连接，再启用这张卡片" : config.enabled ? "点击停用" : "启用这张卡片"}
+                    onClick={() => toggle(config)}
+                  >{busy ? "处理中…" : config.enabled ? "已启用" : "启用"}</button>
+                  <button className="model-test-button" type="button" aria-label={`测试 ${config.name}`} title="测试连接（只请求 GET /models）" disabled={testing || busy} onClick={() => test(config)}>{testing ? <span className="model-spinner" /> : <TestIcon />}<span>{testing ? "测试中" : "测试"}</span></button>
+                  <button className="model-icon-button model-action-with-text" type="button" aria-label={`编辑 ${config.name}`} title="编辑" disabled={busy} onClick={() => setDialog({ kind: config.kind, editing: config })}><EditIcon /><span>编辑</span></button>
+                  <button className="model-icon-button danger model-action-with-text" type="button" aria-label={`删除 ${config.name}`} title="删除" disabled={busy} onClick={() => setDeleteTarget(config)}><TrashIcon /><span>删除</span></button>
+                </div>
+              </article>;
+            })}
+          </div>}
       </section>
+
+      {dialog ? <ModelConfigDialog
+        key={`${dialog.kind}-${dialog.editing?.id || "new"}`}
+        kind={dialog.kind}
+        editing={dialog.editing}
+        onClose={() => setDialog(null)}
+        onSaved={savedMessage => { setDialog(null); setMessage(savedMessage); load().catch(() => undefined); }}
+      /> : null}
+      {deleteTarget ? <div className="model-dialog-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && busyId !== deleteTarget.id) setDeleteTarget(null); }}>
+        <div className="model-confirm" role="alertdialog" aria-modal="true" aria-labelledby="model-delete-title">
+          <div className="eyebrow">DELETE CARD</div>
+          <h2 id="model-delete-title">删除卡片</h2>
+          <p>确定删除「{deleteTarget.name}」？{deleteTarget.enabled ? "删除后该类型将没有启用卡片。" : ""}</p>
+          <div className="model-confirm-actions">
+            <button className="pill" type="button" disabled={busyId === deleteTarget.id} onClick={() => setDeleteTarget(null)}>取消</button>
+            <button className="pill model-confirm-delete" type="button" disabled={busyId === deleteTarget.id} onClick={() => remove(deleteTarget)}>{busyId === deleteTarget.id ? "删除中…" : "确认删除"}</button>
+          </div>
+        </div>
+      </div> : null}
       {message || error ? <div className={`toast ${error ? "error" : "success"}`} role={error ? "alert" : "status"}>{error || message}</div> : null}
     </main>
   </>;
