@@ -68,6 +68,7 @@ test("错误码文案覆盖容量、临时资料与预算，未知码回落到�
   assert.match(runErrorMessage("TEMPORARY_CONTENT_PERSISTENCE"), /拦截保存/);
   assert.match(runErrorMessage("RUN_BUDGET_EXCEEDED"), /预算/);
   assert.match(runErrorMessage("CHAT_MODEL_NOT_CONFIGURED"), /模型配置/);
+  assert.match(runErrorMessage("MODEL_REQUEST_FAILED"), /模型请求失败/);
   assert.match(runErrorMessage("SOMETHING_ELSE"), /生成失败/);
   assert.match(runErrorMessage(), /生成失败/);
 });

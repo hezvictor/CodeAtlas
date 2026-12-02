@@ -53,8 +53,8 @@ test("检索摘要包含状态、资料段数、代码段数与耗时", () => {
   assert.match(headline, /420 ms/);
 });
 
-test("没有检索摘要时回落到面板标题", () => {
-  assert.equal(retrievalHeadline(null), "本会话文件");
+test("没有检索摘要时提示尚未检索", () => {
+  assert.equal(retrievalHeadline(null), "尚未检索知识库");
 });
 
 test("文档副标题区分已引用、仅命中与源文件删除", () => {

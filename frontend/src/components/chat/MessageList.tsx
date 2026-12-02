@@ -59,7 +59,11 @@ export default function MessageList({ messages, running, steps, onRetry, onRegen
             ? <p className="message-plain">{message.content}</p>
             : message.content
               ? <MessageContent content={message.content} />
-              : <p className="message-plain muted">正在生成…</p>}
+              : message.status === "failed"
+                ? <p className="message-plain muted">生成失败，请检查模型连接后重试。</p>
+                : message.status === "cancelled"
+                  ? <p className="message-plain muted">已停止生成。</p>
+                  : <p className="message-plain muted">正在生成…</p>}
           <footer className="message-actions">
             <CopyButton text={message.content} />
             {message.id && !running && message.role === "user" && <button type="button" className="message-action" onClick={() => {

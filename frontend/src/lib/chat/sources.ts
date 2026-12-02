@@ -19,7 +19,7 @@ export function groupDocuments(documents: SessionSourceDocument[]): { material: 
 }
 
 export function retrievalHeadline(summary: RetrievalSummary | null): string {
-  if (!summary) return "本会话文件";
+  if (!summary) return "尚未检索知识库";
   const status = RETRIEVAL_STATUS_LABELS[summary.status || "not_requested"] || "已完成检索";
   const parts = [status];
   if (summary.materials) parts.push(`资料 ${summary.materials.kept} 段 / ${summary.materials.documents} 篇`);

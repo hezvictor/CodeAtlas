@@ -1,4 +1,5 @@
 ﻿import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TypedDict
@@ -8,6 +9,21 @@ from langgraph.runtime import Runtime
 from langsmith import tracing_context
 
 from .budget import check_context_capacity
+
+logger = logging.getLogger(__name__)
+
+
+def _provider_message(error: Exception) -> str:
+    """A short, credential-free reason from the provider response for logs."""
+    response = getattr(error, "response", None)
+    if response is None:
+        return str(error)[:300]
+    try:
+        payload = response.json()
+        message = payload.get("message") or (payload.get("error") or {}).get("message") or ""
+        return str(message)[:300]
+    except Exception:
+        return ""
 
 
 class ControlState(TypedDict, total=False):
@@ -62,7 +78,13 @@ async def model_node(state: ControlState, runtime: Runtime[AgentRuntime]):
                 await ctx.emit("model.retrying", {"step_id": f"model-{calls}", "title": "重试模型请求"})
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as error:
+        logger.warning(
+            "chat model request failed: type=%s status=%s provider=%s",
+            type(error).__name__,
+            getattr(getattr(error, "response", None), "status_code", None),
+            _provider_message(error),
+        )
         raise RuntimeError("MODEL_REQUEST_FAILED") from None
     context["messages"].append({"role": "assistant", "content": content})
     context["answer"] = content

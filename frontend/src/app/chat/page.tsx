@@ -206,7 +206,8 @@ export default function ChatPage() {
   }, [sidebarOpen, sourcesOpen]);
 
   useEffect(() => {
-    if (selectionRef.current.select(active?.id || null)) return;
+    // select() returns true when the selection changed; loading only makes sense then.
+    if (!selectionRef.current.select(active?.id || null)) return;
     cancelReader();
     setMessages([]); setHasMore(false); setNextBefore(null); setCitations([]);
     setRetrieval(null); setSelectedProblem(null);
