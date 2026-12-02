@@ -21,6 +21,7 @@ from ..schemas import (
     RemoteModelsResponse,
 )
 from ..security.provider_credentials import decrypt_secret, encrypt_secret
+from ..services.model_probe import probe_model
 
 router = APIRouter(prefix="/model-configs", tags=["models"])
 
@@ -47,6 +48,9 @@ def config_response(config: ModelConfig) -> ModelConfigResponse:
         enabled=config.enabled,
         status=config.status,
         verification_error=config.verification_error,
+        usability_status=config.usability_status,
+        usability_error=config.usability_error,
+        usability_tested_at=config.usability_tested_at,
         last_tested_at=config.last_tested_at,
         has_api_key=bool(config.api_key_ciphertext),
         created_at=config.created_at,
@@ -158,6 +162,9 @@ async def update_config(
         config.status = "unverified"
         config.verification_error = None
         config.last_tested_at = None
+        config.usability_status = "unverified"
+        config.usability_error = None
+        config.usability_tested_at = None
         # Enabling is only meaningful for a tested card; force a retest.
         config.enabled = False
     await session.commit()
@@ -199,6 +206,30 @@ async def test_config(
     return config_response(config)
 
 
+@router.post("/{config_id}/verify-model", response_model=ModelConfigResponse)
+async def verify_model(
+    config_id: uuid.UUID,
+    user_id=Depends(current_user_id),
+    session: AsyncSession = Depends(get_session),
+):
+    """Send one minimal real request to prove the configured model is usable."""
+    config = await owned_config(config_id, user_id, session)
+    key = decrypt_secret(config.api_key_ciphertext, config.api_key_nonce)
+    credentials = (config.base_url, config.api_key_ciphertext, config.api_key_nonce, config.model_name)
+    status, error = await probe_model(config.kind, config.base_url, key, config.model_name)
+    await session.refresh(config, with_for_update=True)
+    if (config.base_url, config.api_key_ciphertext, config.api_key_nonce, config.model_name) != credentials:
+        raise HTTPException(409, "配置在测试期间已变更，请重新测试")
+    config.usability_status = status
+    config.usability_error = error
+    config.usability_tested_at = datetime.now(UTC)
+    if status == "failed":
+        config.enabled = False
+    await session.commit()
+    await session.refresh(config)
+    return config_response(config)
+
+
 @router.post("/{config_id}/enable", response_model=ModelConfigResponse)
 async def enable_config(
     config_id: uuid.UUID,
@@ -208,6 +239,8 @@ async def enable_config(
     config = await owned_config(config_id, user_id, session)
     if config.status not in READY_STATUSES:
         raise HTTPException(409, "请先测试连接，确认可用后再启用")
+    if config.usability_status != "verified":
+        raise HTTPException(409, "请先完成「模型可用性测试」，确认模型能真实调用后再启用")
     await session.execute(
         update(ModelConfig)
         .where(

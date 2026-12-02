@@ -9,13 +9,17 @@ import {
   configsOfKind,
   enabledConfig,
   enabledSummary,
+  enableHint,
   formatContextWindow,
   formatTestedAt,
+  formatUsabilityAt,
   MODEL_KINDS,
   ModelConfig,
   ModelKind,
   statusLabel,
   statusTone,
+  usabilityLabel,
+  usabilityTone,
 } from "./model-config";
 import { EditIcon, KindIcon, PlusIcon, TestIcon, TrashIcon } from "./icons";
 
@@ -37,6 +41,7 @@ export default function ModelSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState("");
   const [testingId, setTestingId] = useState("");
+  const [verifyingId, setVerifyingId] = useState("");
   const [dialog, setDialog] = useState<DialogState>(null);
   const [deleteTarget, setDeleteTarget] = useState<ModelConfig | null>(null);
   const [message, setMessage] = useState("");
@@ -98,6 +103,23 @@ export default function ModelSettingsPage() {
     } finally { setTestingId(""); }
   }
 
+  async function verifyModel(config: ModelConfig) {
+    if (verifyingId) return;
+    setVerifyingId(config.id); setError(""); setMessage(`正在真实调用「${config.name}」验证模型可用性…`);
+    try {
+      const updated = await responseJson<ModelConfig>(await apiFetch(`${API}/model-configs/${config.id}/verify-model`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${getToken()}`, "Content-Type": "application/json" },
+      }));
+      setConfigs(items => items.map(item => item.id === updated.id ? updated : item));
+      setMessage(updated.usability_status === "verified"
+        ? "模型可用性验证通过，可以启用这张卡片"
+        : updated.usability_error || "模型不可用，请检查模型名称是否已开通");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "模型可用性验证失败");
+    } finally { setVerifyingId(""); }
+  }
+
   async function remove(config: ModelConfig) {
     setBusyId(config.id); setError(""); setMessage("");
     try {
@@ -122,7 +144,7 @@ export default function ModelSettingsPage() {
       <div className="model-settings-hero">
         <div>
           <h1 className="page-title">模型配置</h1>
-          <p className="sub">每张卡片是一组独立的 Base URL、API Key 和模型名称。聊天、知识库索引和重排只读取当前启用的卡片；同一类型同时只能启用一张。</p>
+          <p className="sub">每张卡片是一组独立的 Base URL、API Key 和模型名称。聊天、知识库索引和重排只读取当前启用的卡片；同一类型同时只能启用一张。启用前需要先「测试」连接，再「验证」模型能真实调用。</p>
         </div>
         <button className="pill fill model-new-button" type="button" onClick={() => setDialog({ kind: tab, editing: null })}><PlusIcon /> 新建卡片</button>
       </div>
@@ -156,14 +178,15 @@ export default function ModelSettingsPage() {
         {loading ? <div className="panel model-empty">正在读取模型配置…</div>
           : currentConfigs.length === 0 ? <div className="panel model-empty">
             <strong>还没有{tab === "chat" ? "聊天" : tab === "embedding" ? " Embedding" : " Reranker"}卡片</strong>
-            <p>新建一张卡片，填写 Base URL、API Key 和模型名称，测试连接后即可启用。</p>
+            <p>新建一张卡片，填写 Base URL、API Key 和模型名称，先测试连接，再验证模型可用后即可启用。</p>
             <button className="pill fill" type="button" onClick={() => setDialog({ kind: tab, editing: null })}><PlusIcon /> 新建卡片</button>
           </div>
           : <div className="model-card-list">
             {currentConfigs.map(config => {
               const busy = busyId === config.id;
               const testing = testingId === config.id;
-              const enableDisabled = !config.enabled && !canEnable(config.status);
+              const verifying = verifyingId === config.id;
+              const enableDisabled = !config.enabled && !canEnable(config.status, config.usability_status);
               return <article className={`model-card ${config.enabled ? "enabled" : ""}`} key={config.id}>
                 <div className={`model-card-icon ${config.kind}`}><KindIcon kind={config.kind} /></div>
                 <div className="model-card-body">
@@ -171,6 +194,7 @@ export default function ModelSettingsPage() {
                     <strong>{config.name}</strong>
                     {config.enabled ? <span className="model-in-use">使用中</span> : null}
                     <span className={`model-status ${statusTone(config.status)}`}>{statusLabel(config.status)}</span>
+                    <span className={`model-status ${usabilityTone(config.usability_status)}`}>{usabilityLabel(config.usability_status)}</span>
                   </div>
                   <div className="model-card-meta">
                     <span className="model-pill">{config.model_name}</span>
@@ -179,17 +203,19 @@ export default function ModelSettingsPage() {
                   </div>
                   <a className="model-card-url" href={config.base_url} target="_blank" rel="noreferrer">{config.base_url}</a>
                   {config.verification_error ? <p className="model-card-error">{config.verification_error}</p> : null}
-                  <small className="model-card-tested">{formatTestedAt(config.last_tested_at)}</small>
+                  {config.usability_error ? <p className="model-card-error">模型可用性：{config.usability_error}</p> : null}
+                  <small className="model-card-tested">{formatTestedAt(config.last_tested_at)}{config.usability_tested_at ? ` · ${formatUsabilityAt(config.usability_tested_at)}` : ""}</small>
                 </div>
                 <div className="model-card-actions">
                   <button
                     className={`model-enable ${config.enabled ? "on" : ""}`}
                     type="button"
                     disabled={busy || enableDisabled}
-                    title={enableDisabled ? "请先测试连接，再启用这张卡片" : config.enabled ? "点击停用" : "启用这张卡片"}
+                    title={config.enabled ? "点击停用" : enableHint(config.status, config.usability_status)}
                     onClick={() => toggle(config)}
                   >{busy ? "处理中…" : config.enabled ? "已启用" : "启用"}</button>
-                  <button className="model-test-button" type="button" aria-label={`测试 ${config.name}`} title="测试连接（只请求 GET /models）" disabled={testing || busy} onClick={() => test(config)}>{testing ? <span className="model-spinner" /> : <TestIcon />}<span>{testing ? "测试中" : "测试"}</span></button>
+                  <button className="model-test-button" type="button" aria-label={`测试连接 ${config.name}`} title="测试连接（只请求 GET /models，不调用模型）" disabled={testing || busy} onClick={() => test(config)}>{testing ? <span className="model-spinner" /> : <TestIcon />}<span>{testing ? "测试中" : "测试"}</span></button>
+                  <button className="model-test-button verify" type="button" aria-label={`验证模型 ${config.name}`} title="模型可用性测试（真实调用一次模型，会产生一次极小请求）" disabled={verifying || busy} onClick={() => verifyModel(config)}>{verifying ? <span className="model-spinner" /> : <TestIcon />}<span>{verifying ? "验证中" : "验证"}</span></button>
                   <button className="model-icon-button model-action-with-text" type="button" aria-label={`编辑 ${config.name}`} title="编辑" disabled={busy} onClick={() => setDialog({ kind: config.kind, editing: config })}><EditIcon /><span>编辑</span></button>
                   <button className="model-icon-button danger model-action-with-text" type="button" aria-label={`删除 ${config.name}`} title="删除" disabled={busy} onClick={() => setDeleteTarget(config)}><TrashIcon /><span>删除</span></button>
                 </div>

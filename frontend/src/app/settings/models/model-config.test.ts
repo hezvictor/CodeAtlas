@@ -6,12 +6,16 @@ import {
   configsOfKind,
   enabledConfig,
   enabledSummary,
+  enableHint,
   formatContextWindow,
   formatTestedAt,
+  formatUsabilityAt,
   MODEL_KINDS,
   statusLabel,
   statusTone,
   parseContextWindow,
+  usabilityLabel,
+  usabilityTone,
   type ModelConfig,
 } from "./model-config";
 
@@ -26,6 +30,9 @@ function config(overrides: Partial<ModelConfig> = {}): ModelConfig {
     enabled: false,
     status: "unverified",
     verification_error: null,
+    usability_status: "unverified",
+    usability_error: null,
+    usability_tested_at: null,
     last_tested_at: null,
     has_api_key: true,
     created_at: "2026-01-01T00:00:00Z",
@@ -54,11 +61,27 @@ test("状态文案和色调覆盖四种状态", () => {
   assert.equal(statusTone("unverified"), "idle");
 });
 
-test("只有 verified / unsupported 可以启用", () => {
-  assert.equal(canEnable("verified"), true);
-  assert.equal(canEnable("unsupported"), true);
-  assert.equal(canEnable("unverified"), false);
-  assert.equal(canEnable("failed"), false);
+test("连接和模型可用性都通过才允许启用", () => {
+  assert.equal(canEnable("verified", "verified"), true);
+  assert.equal(canEnable("unsupported", "verified"), true);
+  assert.equal(canEnable("verified", "unverified"), false);
+  assert.equal(canEnable("unsupported", "failed"), false);
+  assert.equal(canEnable("unverified", "verified"), false);
+  assert.equal(canEnable("failed", "verified"), false);
+
+  assert.match(enableHint("unverified", "unverified"), /测试连接/);
+  assert.match(enableHint("verified", "unverified"), /可用性测试/);
+  assert.match(enableHint("verified", "verified"), /启用/);
+});
+
+test("模型可用性状态有独立文案和色调", () => {
+  assert.equal(usabilityLabel("verified"), "模型可用");
+  assert.equal(usabilityLabel("failed"), "模型不可用");
+  assert.equal(usabilityLabel("unverified"), "模型未验证");
+  assert.equal(usabilityLabel("mystery"), "模型未验证");
+  assert.equal(usabilityTone("verified"), "ready");
+  assert.equal(usabilityTone("failed"), "error");
+  assert.equal(usabilityTone("unverified"), "idle");
 });
 
 test("按类型过滤并找到唯一启用卡片", () => {
@@ -89,4 +112,6 @@ test("测试时间格式化对空值和非法值安全", () => {
   assert.equal(formatTestedAt(null), "");
   assert.equal(formatTestedAt("not-a-date"), "");
   assert.match(formatTestedAt("2026-01-01T00:00:00Z"), /最近测试/);
+  assert.equal(formatUsabilityAt(null), "");
+  assert.match(formatUsabilityAt("2026-01-01T00:00:00Z"), /最近可用性测试/);
 });

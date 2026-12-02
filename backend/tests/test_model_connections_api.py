@@ -48,9 +48,21 @@ def _patch_probe(monkeypatch, *, status="verified", error=None, models=None):
     return calls
 
 
-async def _mark_ready(session, config_id, status="verified"):
+def _patch_usability(monkeypatch, *, status="verified", error=None):
+    calls = []
+
+    async def fake_probe(kind, base_url, api_key, model_name):
+        calls.append((kind, base_url, model_name))
+        return status, error
+
+    monkeypatch.setattr(model_configs, "probe_model", fake_probe)
+    return calls
+
+
+async def _mark_ready(session, config_id, status="verified", usability="verified"):
     row = await session.get(ModelConfig, uuid.UUID(config_id))
     row.status = status
+    row.usability_status = usability
     await session.commit()
 
 
@@ -60,6 +72,7 @@ async def test_create_encrypts_key_and_never_returns_plaintext(client, user, ses
     assert body["has_api_key"] is True
     assert body["enabled"] is False
     assert body["status"] == "unverified"
+    assert body["usability_status"] == "unverified"
     assert "api_key" not in body
 
     stored = await session.get(ModelConfig, uuid.UUID(body["id"]))
@@ -97,12 +110,15 @@ async def test_update_name_keeps_status_but_credentials_reset_and_disable(client
     assert renamed.json()["name"] == "新名字"
     assert renamed.json()["enabled"] is True
     assert renamed.json()["status"] == "verified"
+    assert renamed.json()["usability_status"] == "verified"
 
     changed = await client.patch(f"{BASE}/{created['id']}", headers=user.headers, json={"model_name": "another-model"})
     assert changed.status_code == 200
     assert changed.json()["enabled"] is False
     assert changed.json()["status"] == "unverified"
     assert changed.json()["verification_error"] is None
+    assert changed.json()["usability_status"] == "unverified"
+    assert changed.json()["usability_tested_at"] is None
 
 
 async def test_update_without_changes_is_rejected(client, user):
@@ -143,14 +159,51 @@ async def test_failed_test_disables_an_enabled_card(client, user, session, monke
     assert response.json()["enabled"] is False
 
 
-async def test_unsupported_provider_can_be_enabled(client, user, monkeypatch):
+async def test_unsupported_provider_can_be_enabled_after_usability_check(client, user, monkeypatch):
     _, created = await _create(client, user)
     _patch_probe(monkeypatch, status="unsupported", error="服务商不支持 GET /models")
+    _patch_usability(monkeypatch, status="verified")
     tested = await client.post(f"{BASE}/{created['id']}/test", headers=user.headers)
     assert tested.json()["status"] == "unsupported"
+    verified = await client.post(f"{BASE}/{created['id']}/verify-model", headers=user.headers)
+    assert verified.json()["usability_status"] == "verified"
     enabled = await client.post(f"{BASE}/{created['id']}/enable", headers=user.headers)
     assert enabled.status_code == 200
     assert enabled.json()["enabled"] is True
+
+
+async def test_enable_requires_usability_test(client, user, session):
+    _, created = await _create(client, user)
+    await _mark_ready(session, created["id"], usability="unverified")
+    response = await client.post(f"{BASE}/{created['id']}/enable", headers=user.headers)
+    assert response.status_code == 409
+    assert "可用性" in response.json()["message"]
+
+
+async def test_verify_model_sends_one_real_probe(client, user, monkeypatch):
+    _, created = await _create(client, user)
+    calls = _patch_usability(monkeypatch, status="verified")
+    response = await client.post(f"{BASE}/{created['id']}/verify-model", headers=user.headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["usability_status"] == "verified"
+    assert body["usability_error"] is None
+    assert body["usability_tested_at"] is not None
+    assert body["enabled"] is False
+    assert calls == [("chat", PUBLIC_URL, "test-model")]
+
+
+async def test_failed_usability_test_disables_an_enabled_card(client, user, session, monkeypatch):
+    _, created = await _create(client, user)
+    await _mark_ready(session, created["id"])
+    assert (await client.post(f"{BASE}/{created['id']}/enable", headers=user.headers)).status_code == 200
+
+    _patch_usability(monkeypatch, status="failed", error="模型未开通")
+    response = await client.post(f"{BASE}/{created['id']}/verify-model", headers=user.headers)
+    assert response.status_code == 200
+    assert response.json()["usability_status"] == "failed"
+    assert response.json()["usability_error"] == "模型未开通"
+    assert response.json()["enabled"] is False
 
 
 async def test_only_one_card_per_kind_can_be_enabled(client, user, session):
@@ -214,6 +267,7 @@ async def test_cards_are_user_scoped(client, user, other_user):
         ("patch", f"{BASE}/{created['id']}", {"name": "hijack"}),
         ("delete", f"{BASE}/{created['id']}", None),
         ("post", f"{BASE}/{created['id']}/test", None),
+        ("post", f"{BASE}/{created['id']}/verify-model", None),
         ("post", f"{BASE}/{created['id']}/enable", None),
         ("post", f"{BASE}/{created['id']}/remote-models", None),
     ):

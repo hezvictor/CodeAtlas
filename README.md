@@ -8,7 +8,7 @@
 |---|---|
 | Web | Next.js 15、React 19、TypeScript、自定义 CSS |
 | API | Python 3.11+、FastAPI、Pydantic、SQLAlchemy Async |
-| 数据库 | PostgreSQL 16 + pgvector、Alembic（当前 head `0020`） |
+| 数据库 | PostgreSQL 16 + pgvector、Alembic（当前 head `0021`） |
 | 后台任务 | Arq Worker、Redis |
 | Agent | LangGraph 单图 + PostgreSQL checkpoint（仅控制状态） |
 | 私有临时上下文 | 独立非持久 Redis（`EPHEMERAL_REDIS_URL`） |
@@ -73,7 +73,7 @@ npm install
 npm run dev                          # http://localhost:3000
 ```
 
-模型配置在 Web 页面（`/settings/models`）完成，不写入 `.env`：聊天、Embedding、Reranker 各自维护独立卡片，每张卡片是一组 Base URL + API Key + 模型名称，同一类型只能启用一张。连接测试只请求 `GET /models`，不调用聊天、向量或重排接口，因此不会产生消息消费。聊天和知识库只读取当前启用的卡片；后端没有任何项目级模型凭证回退通道。`EMBEDDING_DIMENSIONS` 必须与数据库向量列一致（固定 1024）。聊天运行时保留「单次检索 + 单次模型调用」，不做多轮工具补查。
+模型配置在 Web 页面（`/settings/models`）完成，不写入 `.env`：聊天、Embedding、Reranker 各自维护独立卡片，每张卡片是一组 Base URL + API Key + 模型名称，同一类型只能启用一张。启用前需要两步验证：**测试连接**只请求 `GET /models`，不调用模型、不产生消息消费；**模型可用性测试**会按类型真实调用一次（聊天一次 1 token 级补全、Embedding 嵌入一段短文本、Reranker 重排两条），用于发现「模型能在列表里看到但未开通/无权限/不可用」的情况。两步都通过才允许启用。聊天和知识库只读取当前启用的卡片；后端没有任何项目级模型凭证回退通道。`EMBEDDING_DIMENSIONS` 必须与数据库向量列一致（固定 1024）。聊天运行时保留「单次检索 + 单次模型调用」，不做多轮工具补查。
 
 ## 知识库与检索
 

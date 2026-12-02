@@ -23,13 +23,13 @@ class TestMigrationScripts:
     def test_single_head(self):
         """多 head 会让 alembic upgrade head 变得不确定，必须只有一个。"""
         heads = _script_directory().get_heads()
-        assert heads == ["0020_knowledge_kinds"]
+        assert heads == ["0021_model_usability"]
 
     def test_revision_chain_is_linear_and_complete(self):
         """从 base 到 head 必须是一条无分支、无断档的链。"""
         script = _script_directory()
         revisions = list(script.walk_revisions())
-        assert len(revisions) == 20
+        assert len(revisions) == 21
 
         for current, parent in zip(revisions, revisions[1:], strict=False):
             assert current.down_revision == (parent.revision if parent else None)
@@ -43,7 +43,7 @@ class TestMigrationScripts:
 class TestDatabaseSchema:
     async def test_alembic_version_matches_head(self, session):
         version = await session.scalar(text("SELECT version_num FROM alembic_version"))
-        assert version == "0020_knowledge_kinds"
+        assert version == "0021_model_usability"
 
     async def test_pgvector_extension_is_enabled(self, session):
         """向量检索依赖 pgvector 扩展，缺了它上传索引会直接失败。"""

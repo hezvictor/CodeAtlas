@@ -25,6 +25,20 @@ class OpenAICompatibleChatProvider:
             items = response.json().get("data") or []
         return [str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")]
 
+    async def probe_chat(self, model: str) -> None:
+        """Send one tiny completion to prove the model is actually callable.
+
+        Unlike ``list_models`` this catches "listed but not activated" models.
+        """
+        body = {"model": model, "messages": [{"role": "user", "content": "ping"}], "stream": False, "max_tokens": 16}
+        base_url, host, extensions = pin_provider_base_url(self.base_url)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10), trust_env=False) as client:
+            response = await client.post(f"{base_url}/chat/completions", headers={**self.headers, **host},
+                                         extensions=extensions, json=body)
+            response.raise_for_status()
+            if not response.json().get("choices"):
+                raise ValueError("provider returned no choices")
+
     async def complete(self, messages: list[dict], model: str, *, stop_event: asyncio.Event | None = None,
                        max_tokens: int = 4096) -> str:
         body = {"model": model, "messages": messages, "stream": False, "max_tokens": max_tokens}

@@ -274,6 +274,8 @@
 .model-card-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 5px;
 }
 .model-enable {
@@ -317,6 +319,14 @@
 .model-test-button:disabled {
   cursor: not-allowed;
   opacity: .45;
+}
+.model-test-button.verify {
+  border-color: #cfe0f0;
+  color: #1e5f96;
+}
+.model-test-button.verify:hover:not(:disabled) {
+  border-color: #9cc4e8;
+  background: #eaf3fc;
 }
 .model-test-button svg {
   width: 14px;

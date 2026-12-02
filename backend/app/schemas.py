@@ -455,6 +455,9 @@ class ModelConfigResponse(BaseModel):
     enabled: bool = False
     status: str = "unverified"
     verification_error: str | None = None
+    usability_status: str = "unverified"
+    usability_error: str | None = None
+    usability_tested_at: datetime | None = None
     last_tested_at: datetime | None = None
     has_api_key: bool = False
     created_at: datetime

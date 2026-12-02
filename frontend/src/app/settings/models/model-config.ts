@@ -10,6 +10,9 @@ export type ModelConfig = {
   enabled: boolean;
   status: string;
   verification_error: string | null;
+  usability_status: string;
+  usability_error: string | null;
+  usability_tested_at: string | null;
   last_tested_at: string | null;
   has_api_key: boolean;
   created_at: string;
@@ -50,8 +53,29 @@ export function statusTone(status: string): "ready" | "warning" | "error" | "idl
   return "idle";
 }
 
-export function canEnable(status: string): boolean {
-  return status === "verified" || status === "unsupported";
+export function usabilityLabel(status: string): string {
+  return ({
+    verified: "模型可用",
+    failed: "模型不可用",
+    unverified: "模型未验证",
+  } as Record<string, string>)[status] || "模型未验证";
+}
+
+export function usabilityTone(status: string): "ready" | "error" | "idle" {
+  if (status === "verified") return "ready";
+  if (status === "failed") return "error";
+  return "idle";
+}
+
+export function canEnable(status: string, usabilityStatus: string): boolean {
+  const reachable = status === "verified" || status === "unsupported";
+  return reachable && usabilityStatus === "verified";
+}
+
+export function enableHint(status: string, usabilityStatus: string): string {
+  if (status !== "verified" && status !== "unsupported") return "请先测试连接，再启用这张卡片";
+  if (usabilityStatus !== "verified") return "请先完成模型可用性测试，再启用这张卡片";
+  return "启用这张卡片";
 }
 
 export function configsOfKind(configs: ModelConfig[], kind: ModelKind): ModelConfig[] {
@@ -78,6 +102,13 @@ export function formatTestedAt(value: string | null): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   return `最近测试 ${date.toLocaleString("zh-CN", { hour12: false })}`;
+}
+
+export function formatUsabilityAt(value: string | null): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return `最近可用性测试 ${date.toLocaleString("zh-CN", { hour12: false })}`;
 }
 
 export function parseContextWindow(value: string): number | null | undefined {
