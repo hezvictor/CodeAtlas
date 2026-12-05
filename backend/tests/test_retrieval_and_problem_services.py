@@ -236,7 +236,7 @@ class TestProblemService:
         template = Problem(
             id=uuid.uuid4(), owner_user_id=None, source_type="system", slug="template-1", title="模板题",
             difficulty="easy", tags=["dp"], statement="s", input_description="i", output_description="o",
-            examples=[], constraints="c", supported_languages=["cpp"],
+            examples=[], constraints="c", supported_languages=["cpp17"],
         )
         session.add(template)
         await session.commit()
@@ -244,10 +244,12 @@ class TestProblemService:
         cloned = await problems_service.clone_system_problems(session, user.id)
         await session.commit()
 
-        assert len(cloned) == 1
-        assert cloned[0].owner_user_id == user.id
-        assert cloned[0].source_type == "default"
-        assert cloned[0].slug == f"default-template-1-{user.id.hex}"
+        # The test fixture seeds the five production templates too.
+        assert len(cloned) == 6
+        copied = next(item for item in cloned if item.slug.startswith("default-template-1-"))
+        assert copied.owner_user_id == user.id
+        assert copied.source_type == "default"
+        assert copied.slug == f"default-template-1-{user.id.hex}"
 
     async def test_update_only_applies_provided_fields(self, session):
         user = await self._user(session)
@@ -255,7 +257,7 @@ class TestProblemService:
         await session.commit()
 
         updated = await problems_service.update_problem(
-            session, problem.id, user.id, ProblemUpdate(title="新标题")
+            session, problem, ProblemUpdate(title="新标题")
         )
         assert updated.title == "新标题"
         assert updated.statement == "statement text"
@@ -265,7 +267,7 @@ class TestProblemService:
         problem = await problems_service.create_problem(session, user.id, self._payload())
         await session.commit()
 
-        await problems_service.delete_problem(session, problem.id, user.id)
+        await problems_service.delete_problem(session, problem)
         await session.commit()
 
         assert await session.scalar(select(Problem).where(Problem.id == problem.id)) is None

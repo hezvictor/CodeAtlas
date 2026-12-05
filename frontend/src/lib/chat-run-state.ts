@@ -1,4 +1,4 @@
-import type { Citation, RetrievalStatus, RetrievalSummary } from "./chat/types";
+﻿import type { Citation, RetrievalStatus, RetrievalSummary } from "./chat/types";
 import { reduceAgentEvent, runErrorMessage, type AgentStep } from "./agent-events";
 
 export type StreamPayload = {
@@ -12,6 +12,10 @@ export type StreamPayload = {
   status?: string;
   items?: Citation[];
   message?: string;
+  tool_summary?: Record<string, unknown> | null;
+  tool?: string;
+  title?: string;
+  summary?: Record<string, unknown>;
   materials?: RetrievalSummary["materials"];
   code_pool?: RetrievalSummary["code"];
   reranked?: boolean;
@@ -29,13 +33,15 @@ export type RunView = {
   retrievalStatus: RetrievalStatus;
   retrieval: RetrievalSummary | null;
   citations: Citation[];
+  toolSummary: Record<string, unknown> | null;
   disconnected: boolean;
 };
 
 export function emptyRunView(): RunView {
   return {
     runId: "", status: "", answer: "", snapshotSequence: 0,
-    steps: [], retrievalStatus: "not_requested", retrieval: null, citations: [], disconnected: false,
+    steps: [], retrievalStatus: "not_requested", retrieval: null, citations: [],
+    toolSummary: null, disconnected: false,
   };
 }
 
@@ -63,7 +69,8 @@ export function updateAssistantMessage<T extends {
   return messages.map(item => {
     if (item.role !== "assistant" || (item.id && item.id !== view.messageId)) return item;
     return { ...item, ...(view.messageId ? { id: view.messageId } : {}),
-      content: view.answer, status: view.status };
+      content: view.answer, status: view.status,
+      ...(view.toolSummary ? { tool_summary: view.toolSummary } : {}) };
   });
 }
 
@@ -96,6 +103,7 @@ export function reduceRunFrame(state: RunView, event: string, data: StreamPayloa
     };
   } else if (event === "message.final") {
     next.answer = data.content || state.answer;
+    next.toolSummary = data.tool_summary || state.toolSummary;
   } else if (event === "citations.validated") {
     next.citations = data.items || [];
   } else if (event === "run.interrupted") {

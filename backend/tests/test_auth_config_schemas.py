@@ -201,7 +201,7 @@ class TestSchemas:
         with pytest.raises(ValidationError):
             ProblemCreate(**payload, supported_languages=[])
         created = ProblemCreate(**payload)
-        assert created.supported_languages == ["cpp", "java", "python"]
+        assert created.supported_languages == ["cpp17", "python3"]
 
     def test_problem_update_requires_a_field(self):
         from app.schemas import ProblemUpdate

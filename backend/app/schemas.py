@@ -112,7 +112,8 @@ class MessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID; conversation_id: uuid.UUID; role: str; content: str; status: str; model: str | None; model_name_snapshot: str | None = None; retrieved_chunk_ids: list[uuid.UUID]
     duration_ms: int | None; problem_id: uuid.UUID | None
-    mode: str; solution_language: str | None; created_at: datetime; position: int
+    mode: str; solution_language: str | None; tool_summary: dict | None = None
+    created_at: datetime; position: int
 class MessagePage(BaseModel):
     items: list[MessageResponse]
     has_more: bool
@@ -149,6 +150,17 @@ def _clean_unique_strings(values: list[str]) -> list[str]:
     return result
 
 
+SUPPORTED_LANGUAGE_IDS = ("cpp17", "python3")
+DEFAULT_JUDGE_CONFIG = "type: default\ntime: 1s\nmemory: 256m\n"
+
+
+class ProblemExample(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    input: str = ""
+    output: str = ""
+    explanation: str | None = None
+
+
 class ProblemFields(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     difficulty: str = Field(min_length=1, max_length=30)
@@ -156,9 +168,14 @@ class ProblemFields(BaseModel):
     statement: str = Field(min_length=1, max_length=50000)
     input_description: str = Field(min_length=1, max_length=20000)
     output_description: str = Field(min_length=1, max_length=20000)
-    examples: list[dict] = Field(default_factory=list, max_length=20)
+    examples: list[ProblemExample] = Field(default_factory=list, max_length=20)
     constraints: str = Field(min_length=1, max_length=20000)
-    supported_languages: list[str] = Field(default_factory=lambda: ["cpp", "java", "python"], max_length=10)
+    supported_languages: list[str] = Field(
+        default_factory=lambda: list(SUPPORTED_LANGUAGE_IDS), max_length=10
+    )
+    time_limit_ms: int = Field(default=1000, ge=100, le=60000)
+    memory_limit_kb: int = Field(default=262144, ge=16384, le=524288)
+    judge_config: str | None = Field(default=None, max_length=65536)
 
     @field_validator(
         "title",
@@ -172,19 +189,21 @@ class ProblemFields(BaseModel):
     def normalize_problem_text(cls, value: str) -> str:
         return _clean_text(value)
 
-    @field_validator("tags", "supported_languages")
+    @field_validator("tags")
     @classmethod
-    def normalize_problem_lists(cls, value: list[str]) -> list[str]:
-        result = _clean_unique_strings(value)
-        if not result and cls.model_fields.get("supported_languages"):
-            return result
-        return result
+    def normalize_tags(cls, value: list[str]) -> list[str]:
+        return _clean_unique_strings(value)
 
-    @model_validator(mode="after")
-    def validate_languages(self):
-        if not self.supported_languages:
+    @field_validator("supported_languages")
+    @classmethod
+    def normalize_languages(cls, value: list[str]) -> list[str]:
+        result = _clean_unique_strings(value)
+        if not result:
             raise ValueError("at least one supported language is required")
-        return self
+        unsupported = [item for item in result if item not in SUPPORTED_LANGUAGE_IDS]
+        if unsupported:
+            raise ValueError(f"unsupported languages: {', '.join(unsupported)}")
+        return result
 
 
 class ProblemCreate(ProblemFields):
@@ -198,9 +217,12 @@ class ProblemUpdate(BaseModel):
     statement: str | None = Field(default=None, min_length=1, max_length=50000)
     input_description: str | None = Field(default=None, min_length=1, max_length=20000)
     output_description: str | None = Field(default=None, min_length=1, max_length=20000)
-    examples: list[dict] | None = Field(default=None, max_length=20)
+    examples: list[ProblemExample] | None = Field(default=None, max_length=20)
     constraints: str | None = Field(default=None, min_length=1, max_length=20000)
     supported_languages: list[str] | None = Field(default=None, max_length=10)
+    time_limit_ms: int | None = Field(default=None, ge=100, le=60000)
+    memory_limit_kb: int | None = Field(default=None, ge=16384, le=524288)
+    judge_config: str | None = Field(default=None, max_length=65536)
 
     @field_validator(
         "title",
@@ -214,40 +236,101 @@ class ProblemUpdate(BaseModel):
     def normalize_optional_problem_text(cls, value: str | None) -> str | None:
         return _clean_text(value) if value is not None else value
 
-    @field_validator("tags", "supported_languages")
+    @field_validator("tags")
     @classmethod
-    def normalize_optional_problem_lists(cls, value: list[str] | None) -> list[str] | None:
+    def normalize_optional_tags(cls, value: list[str] | None) -> list[str] | None:
         return _clean_unique_strings(value) if value is not None else value
+
+    @field_validator("supported_languages")
+    @classmethod
+    def normalize_optional_languages(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        result = _clean_unique_strings(value)
+        if not result:
+            raise ValueError("at least one supported language is required")
+        unsupported = [item for item in result if item not in SUPPORTED_LANGUAGE_IDS]
+        if unsupported:
+            raise ValueError(f"unsupported languages: {', '.join(unsupported)}")
+        return result
 
     @model_validator(mode="after")
     def validate_update(self):
         if not self.model_fields_set:
             raise ValueError("at least one field is required")
-        if self.supported_languages is not None and not self.supported_languages:
-            raise ValueError("at least one supported language is required")
         return self
 
 
+class FileSummary(BaseModel):
+    count: int = 0
+    size_bytes: int = 0
+
+
 class ProblemSummary(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
-    owner_user_id: uuid.UUID
+    display_id: int | None
     source_type: str
     slug: str
     title: str
     difficulty: str
     tags: list[str]
     supported_languages: list[str]
+    time_limit_ms: int
+    memory_limit_kb: int
+    testdata_status: str = "unknown"
+    solved: bool = False
+    n_submit: int = 0
+    n_accept: int = 0
+    updated_at: datetime
 
 
-class ProblemResponse(ProblemSummary):
+class ProblemDetail(ProblemSummary):
     statement: str
     input_description: str
     output_description: str
-    examples: list[dict]
+    examples: list[ProblemExample]
     constraints: str
+    checker_type: str
+    judge_config: str
+    files_summary: dict[str, FileSummary] = Field(default_factory=dict)
+    testdata_verified_at: datetime | None = None
+    testdata_verification_method: str | None = None
+    testdata_error: str | None = None
     created_at: datetime
-    updated_at: datetime
+
+
+ProblemResponse = ProblemDetail
+
+
+class ProblemShareCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    include_testdata: bool = True
+    expires_in_days: int | None = Field(default=30, ge=1, le=3650)
+
+
+class ProblemShareResponse(BaseModel):
+    id: uuid.UUID
+    code: str
+    display_code: str
+    include_testdata: bool
+    testdata_size_bytes: int
+    import_count: int = 0
+    created_at: datetime
+    expires_at: datetime | None
+
+
+class ProblemSharePreview(BaseModel):
+    code: str
+    title: str
+    difficulty: str
+    tags: list[str]
+    statement_excerpt: str
+    include_testdata: bool
+    testdata_count: int
+    testdata_size_bytes: int
+    testdata_status: str
+    created_at: datetime
+    expires_at: datetime | None
 
 
 class ProblemPage(BaseModel):
@@ -260,6 +343,138 @@ class ProblemPage(BaseModel):
 class ProblemFacets(BaseModel):
     difficulties: list[str]
     tags: list[str]
+
+
+FileKind = Literal["testdata", "additional"]
+
+
+class ProblemFileMeta(BaseModel):
+    name: str
+    kind: str
+    size_bytes: int
+    sha256: str
+    content_type: str
+    updated_at: datetime
+    synthetic: bool = False
+
+
+class ProblemFileList(BaseModel):
+    items: list[ProblemFileMeta]
+    total_size_bytes: int
+
+
+class ProblemFileRename(BaseModel):
+    new_name: str = Field(min_length=1, max_length=255)
+
+
+class ProblemFileText(BaseModel):
+    content: str = Field(max_length=65536)
+
+
+class ZipImportResult(BaseModel):
+    imported: list[str] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+class JudgeConfigResponse(BaseModel):
+    yaml: str
+    parsed: dict
+    warnings: list[str] = Field(default_factory=list)
+
+
+class JudgeConfigUpdate(BaseModel):
+    yaml: str = Field(max_length=65536)
+
+
+class SubmissionCreate(BaseModel):
+    problem_id: str = Field(min_length=1, max_length=40)
+    language: str = Field(pattern="^(cpp17|python3)$")
+    code: str = Field(min_length=1, max_length=65536)
+
+
+class SubmissionRun(SubmissionCreate):
+    input: str = Field(default="", max_length=65536)
+
+
+class SubmissionCreated(BaseModel):
+    id: uuid.UUID
+    status: int = 0
+
+
+class SubmissionSummary(BaseModel):
+    id: uuid.UUID
+    problem_id: uuid.UUID
+    problem_display_id: int | None
+    problem_title: str
+    language: str
+    status: int
+    score: int
+    time_ms: int
+    memory_kb: int
+    type: str
+    created_at: datetime
+    judged_at: datetime | None
+
+
+class SubmissionCaseResponse(BaseModel):
+    case_no: int
+    subtask_id: int | None
+    status: int
+    score: int
+    time_ms: int
+    memory_kb: int
+    message: str | None
+
+
+class SubmissionDetail(SubmissionSummary):
+    code: str
+    compile_output: str | None
+    stdout: str | None = None
+    stderr: str | None = None
+    message: str | None
+    rejudge_count: int
+    cases: list[SubmissionCaseResponse] = Field(default_factory=list)
+
+
+class SubmissionPage(BaseModel):
+    items: list[SubmissionSummary]
+    page: int
+    page_size: int
+    total: int
+
+
+class CaseStat(BaseModel):
+    case_no: int
+    total: int
+    passed: int
+
+
+class ProblemStatistics(BaseModel):
+    total_submissions: int
+    accepted_submissions: int
+    acceptance_rate: float
+    status_counts: dict[str, int]
+    case_stats: list[CaseStat]
+    avg_time_ms: float
+    max_time_ms: int
+    avg_memory_kb: float
+    max_memory_kb: int
+    language_counts: dict[str, int]
+    recent: list[SubmissionSummary]
+
+
+class LanguageInfo(BaseModel):
+    id: str
+    name: str
+    version: str
+    source_file: str
+    time_rate: float
+    memory_rate: float
+
+
+class ProblemCopyResult(ProblemDetail):
+    pass
 
 class RetryRequest(BaseModel):
     content: str | None = Field(default=None, min_length=1, max_length=20000)
@@ -458,6 +673,9 @@ class ModelConfigResponse(BaseModel):
     usability_status: str = "unverified"
     usability_error: str | None = None
     usability_tested_at: datetime | None = None
+    tool_capability: str = "unknown"
+    tool_probe_error: str | None = None
+    tool_tested_at: datetime | None = None
     last_tested_at: datetime | None = None
     has_api_key: bool = False
     created_at: datetime

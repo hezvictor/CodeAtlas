@@ -35,6 +35,7 @@ test("空运行视图的初值明确：未开始、无答案、无步骤、未�
     retrievalStatus: "not_requested",
     retrieval: null,
     citations: [],
+    toolSummary: null,
     disconnected: false,
   });
 });
@@ -137,6 +138,17 @@ test("retrieval.completed 记录两个池的摘要与降级信息", () => {
     fallback: "problem_query",
     elapsed_ms: 420,
   });
+});
+
+test("message.final 携带工具结果摘要，并写回助手消息", () => {
+  const summary = { items: [{ tool: "create_problem", status: "ok", display_id: 12 }] };
+  const view = reduceRunFrame(emptyRunView(), "message.final", {
+    message_id: "answer-1", content: "已创建", tool_summary: summary, sequence: 1,
+  });
+  assert.deepEqual(view.toolSummary, summary);
+  const messages = [{ id: "answer-1", role: "assistant" as const, content: "" }];
+  const updated = updateAssistantMessage(messages, view);
+  assert.deepEqual((updated[0] as { tool_summary?: unknown }).tool_summary, summary);
 });
 
 test("citations.validated 整体替换引用列表，空列表会清空", () => {

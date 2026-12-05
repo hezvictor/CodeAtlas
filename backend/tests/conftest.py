@@ -44,6 +44,13 @@ os.environ["S3_ENDPOINT"] = os.environ.get("TEST_S3_ENDPOINT", DEFAULT_TEST_S3_E
 os.environ["BROWSER_S3_ENDPOINT"] = os.environ.get("TEST_S3_ENDPOINT", DEFAULT_TEST_S3_ENDPOINT)
 os.environ["S3_BUCKET"] = os.environ.get("TEST_S3_BUCKET", "agent-test-documents")
 os.environ["AVATAR_BUCKET"] = os.environ.get("TEST_AVATAR_BUCKET", "agent-test-avatars")
+os.environ["JUDGE_BUCKET"] = os.environ.get("TEST_JUDGE_BUCKET", "agent-test-judge")
+os.environ["JUDGE_CACHE_DIR"] = os.environ.get(
+    "TEST_JUDGE_CACHE_DIR", ".pytest_cache/judge-cache"
+)
+os.environ["JUDGE_SANDBOX_URL"] = os.environ.get(
+    "TEST_JUDGE_SANDBOX_URL", "http://127.0.0.1:5050"
+)
 os.environ["MINIO_ROOT_USER"] = os.environ.get("TEST_MINIO_USER", "agent_test")
 os.environ["MINIO_ROOT_PASSWORD"] = os.environ.get("TEST_MINIO_PASSWORD", "isolated-test-only")
 os.environ["JWT_SECRET_KEY"] = "test-jwt-secret-key-0123456789abcdef"
@@ -78,10 +85,11 @@ def _rebind_session_factory() -> None:
 
     from app import main as main_module
     from app import queue as queue_module
+    from app.agent import tools as agent_tools
     from app.chat_runtime import infrastructure, service
     from app.tasks import auth_tasks, document_tasks
 
-    for module in (queue_module, infrastructure, service, auth_tasks, document_tasks):
+    for module in (queue_module, infrastructure, service, auth_tasks, document_tasks, agent_tools):
         module.session_factory = test_session_factory
     # main.py 在导入期 `from .db import engine`，/ready 健康检查用的是这个引用。
     main_module.engine = test_engine
@@ -175,14 +183,29 @@ async def session(db_schema):
         "conversations",
         "model_configs",
         "refresh_tokens",
+        "submission_cases",
+        "submissions",
+        "tool_actions",
+        "tool_invocations",
+        "problem_shares",
+        "problem_files",
         "problems",
         "users",
+        "checkpoint_writes",
+        "checkpoint_blobs",
+        "checkpoints",
     ]
     async with test_engine.begin() as connection:
         await connection.execute(
             text(f"TRUNCATE {', '.join(table_names)} RESTART IDENTITY CASCADE")
         )
     async with test_session_factory() as db_session:
+        # System templates are part of the schema's runtime contract: every
+        # registered user receives a private copy. Tests that focus on other
+        # modules simply ignore the five default rows.
+        from app.seed import upsert_templates
+
+        await upsert_templates(db_session)
         yield db_session
 
 

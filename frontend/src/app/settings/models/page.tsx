@@ -18,6 +18,8 @@ import {
   ModelKind,
   statusLabel,
   statusTone,
+  toolCapabilityLabel,
+  toolCapabilityTone,
   usabilityLabel,
   usabilityTone,
 } from "./model-config";
@@ -112,9 +114,15 @@ export default function ModelSettingsPage() {
         headers: { Authorization: `Bearer ${getToken()}`, "Content-Type": "application/json" },
       }));
       setConfigs(items => items.map(item => item.id === updated.id ? updated : item));
-      setMessage(updated.usability_status === "verified"
-        ? "模型可用性验证通过，可以启用这张卡片"
-        : updated.usability_error || "模型不可用，请检查模型名称是否已开通");
+      if (updated.usability_status !== "verified") {
+        setMessage(updated.usability_error || "模型不可用，请检查模型名称是否已开通");
+      } else if (updated.tool_capability === "verified") {
+        setMessage("聊天可用，工具往返验证通过；普通聊天会自动启用题库工具");
+      } else if (updated.tool_capability === "unsupported") {
+        setMessage("聊天可用，但该模型仅支持聊天，不会收到题库工具");
+      } else {
+        setMessage(updated.tool_probe_error || "聊天可用；工具能力暂时未能确认，普通聊天不受影响");
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "模型可用性验证失败");
     } finally { setVerifyingId(""); }
@@ -144,7 +152,7 @@ export default function ModelSettingsPage() {
       <div className="model-settings-hero">
         <div>
           <h1 className="page-title">模型配置</h1>
-          <p className="sub">每张卡片是一组独立的 Base URL、API Key 和模型名称。聊天、知识库索引和重排只读取当前启用的卡片；同一类型同时只能启用一张。启用前需要先「测试」连接，再「验证」模型能真实调用。</p>
+          <p className="sub">每张卡片是一组独立的 Base URL、API Key 和模型名称。聊天、知识库索引和重排只读取当前启用的卡片；同一类型同时只能启用一张。启用前需要先「测试」连接，再「验证」模型能真实调用；聊天卡片还会做一次工具往返探测，不支持工具的模型仍可用于普通聊天，但会标记为「仅聊天」。</p>
         </div>
         <button className="pill fill model-new-button" type="button" onClick={() => setDialog({ kind: tab, editing: null })}><PlusIcon /> 新建卡片</button>
       </div>
@@ -195,6 +203,7 @@ export default function ModelSettingsPage() {
                     {config.enabled ? <span className="model-in-use">使用中</span> : null}
                     <span className={`model-status ${statusTone(config.status)}`}>{statusLabel(config.status)}</span>
                     <span className={`model-status ${usabilityTone(config.usability_status)}`}>{usabilityLabel(config.usability_status)}</span>
+                    {config.kind === "chat" ? <span className={`model-status ${toolCapabilityTone(config.tool_capability)}`}>{toolCapabilityLabel(config.tool_capability)}</span> : null}
                   </div>
                   <div className="model-card-meta">
                     <span className="model-pill">{config.model_name}</span>
@@ -204,7 +213,8 @@ export default function ModelSettingsPage() {
                   <a className="model-card-url" href={config.base_url} target="_blank" rel="noreferrer">{config.base_url}</a>
                   {config.verification_error ? <p className="model-card-error">{config.verification_error}</p> : null}
                   {config.usability_error ? <p className="model-card-error">模型可用性：{config.usability_error}</p> : null}
-                  <small className="model-card-tested">{formatTestedAt(config.last_tested_at)}{config.usability_tested_at ? ` · ${formatUsabilityAt(config.usability_tested_at)}` : ""}</small>
+                  {config.kind === "chat" && config.tool_probe_error ? <p className="model-card-error">工具能力：{config.tool_probe_error}</p> : null}
+                  <small className="model-card-tested">{formatTestedAt(config.last_tested_at)}{config.usability_tested_at ? ` · ${formatUsabilityAt(config.usability_tested_at)}` : ""}{config.tool_tested_at ? " · 工具能力已探测" : ""}</small>
                 </div>
                 <div className="model-card-actions">
                   <button

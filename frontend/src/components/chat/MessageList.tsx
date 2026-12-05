@@ -3,6 +3,7 @@
 import { useState } from "react";
 import MessageContent from "../MessageContent";
 import ChatRunProgress from "../ChatRunProgress";
+import ToolSummaryCard from "./ToolSummaryCard";
 import type { AgentStep } from "../../lib/agent-events";
 import { CHAT_MODE_LABELS, type ChatMessage, type SolutionLanguage } from "../../lib/chat/types";
 
@@ -17,13 +18,14 @@ const QUICK_STARTS = [
   { title: "帮我写代码", detail: "切到 ACM 解题模式", prompt: "按我的代码风格，写一个完整的解题程序。" },
 ];
 
-export default function MessageList({ messages, running, steps, onRetry, onRegenerate, onQuickStart }: {
+export default function MessageList({ messages, running, steps, onRetry, onRegenerate, onQuickStart, onToolAction }: {
   messages: ChatMessage[];
   running: boolean;
   steps: AgentStep[];
   onRetry: (message: ChatMessage, edited?: string) => void;
   onRegenerate: (message: ChatMessage) => void;
   onQuickStart?: (prompt: string) => void;
+  onToolAction?: (actionId: string, confirm: boolean) => void;
 }) {
   if (!messages.length) {
     return <div className="chat-empty">
@@ -64,6 +66,7 @@ export default function MessageList({ messages, running, steps, onRetry, onRegen
                 : message.status === "cancelled"
                   ? <p className="message-plain muted">已停止生成。</p>
                   : <p className="message-plain muted">正在生成…</p>}
+          {message.role === "assistant" && <ToolSummaryCard summary={message.tool_summary} onToolAction={onToolAction} />}
           <footer className="message-actions">
             <CopyButton text={message.content} />
             {message.id && !running && message.role === "user" && <button type="button" className="message-action" onClick={() => {

@@ -53,9 +53,9 @@ def _patch_usability(monkeypatch, *, status="verified", error=None):
 
     async def fake_probe(kind, base_url, api_key, model_name):
         calls.append((kind, base_url, model_name))
-        return status, error
+        return status, error, "unknown", None
 
-    monkeypatch.setattr(model_configs, "probe_model", fake_probe)
+    monkeypatch.setattr(model_configs, "probe_model_capabilities", fake_probe)
     return calls
 
 

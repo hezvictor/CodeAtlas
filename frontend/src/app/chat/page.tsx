@@ -55,6 +55,7 @@ export default function ChatPage() {
   const [languageOpen, setLanguageOpen] = useState(false);
   const [selectedProblem, setSelectedProblem] = useState<ProblemSummary | null>(null);
   const [activeChatName, setActiveChatName] = useState("");
+  const [activeChatToolCapability, setActiveChatToolCapability] = useState("unknown");
   const [chatConfigLoaded, setChatConfigLoaded] = useState(false);
   const [sources, setSources] = useState<SessionSources>(emptySources());
   const [sourcesLoading, setSourcesLoading] = useState(false);
@@ -82,6 +83,7 @@ export default function ChatPage() {
       const rows = await response.json();
       const enabled = Array.isArray(rows) ? rows.find((item: { enabled?: boolean }) => item.enabled) : null;
       setActiveChatName(enabled?.name || "");
+      setActiveChatToolCapability(enabled?.tool_capability || "unknown");
       setChatConfigLoaded(true);
     } catch {
       // A failed refresh keeps the previous banner state; sending re-checks on the server.
@@ -364,6 +366,28 @@ export default function ChatPage() {
     }
   }
 
+  async function resolveToolAction(actionId: string, confirm: boolean) {
+    try {
+      const response = await apiFetch(`${API}/tool-actions/${encodeURIComponent(actionId)}/${confirm ? "confirm" : "cancel"}`, {
+        method: "POST", headers: auth(),
+      });
+      const data = await response.json() as { status?: string; message?: string };
+      setMessages(items => items.map(item => {
+        if (!item.tool_summary) return item;
+        return {
+          ...item,
+          tool_summary: {
+            items: item.tool_summary.items.map(entry => entry.action_id === actionId
+              ? { ...entry, status: data.status || entry.status, message: data.message || entry.message }
+              : entry),
+          },
+        };
+      }));
+    } catch (error) {
+      reportError(error, "确认操作失败，请稍后重试");
+    }
+  }
+
   async function uploadTemporaryFile(file: File) {
     setUploading(true);
     try {
@@ -452,6 +476,9 @@ export default function ChatPage() {
           title={title}
           mode={mode}
           modelName={activeChatName}
+          toolLabel={activeChatToolCapability === "verified" ? "支持工具"
+            : activeChatToolCapability === "unsupported" ? "仅聊天"
+            : activeChatToolCapability === "failed" ? "工具调用异常" : ""}
           running={running}
           sourcesOpen={sourcesOpen}
           onRename={nextTitle => { if (active) patchConversation(active, { title: nextTitle }); }}
@@ -467,6 +494,7 @@ export default function ChatPage() {
             onRetry={retryMessage}
             onRegenerate={message => retryMessage(message)}
             onQuickStart={prompt => setQuery(prompt)}
+            onToolAction={resolveToolAction}
           />
         </div>
         {active && activeRun?.disconnected && <div className="chat-warning" role="status">连接已断开，后台运行继续。<button type="button" onClick={() => reconnect(active.id)}>重新连接</button></div>}

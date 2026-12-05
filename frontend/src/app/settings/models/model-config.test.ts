@@ -14,6 +14,8 @@ import {
   statusLabel,
   statusTone,
   parseContextWindow,
+  toolCapabilityLabel,
+  toolCapabilityTone,
   usabilityLabel,
   usabilityTone,
   type ModelConfig,
@@ -33,6 +35,9 @@ function config(overrides: Partial<ModelConfig> = {}): ModelConfig {
     usability_status: "unverified",
     usability_error: null,
     usability_tested_at: null,
+    tool_capability: "unknown",
+    tool_probe_error: null,
+    tool_tested_at: null,
     last_tested_at: null,
     has_api_key: true,
     created_at: "2026-01-01T00:00:00Z",
@@ -82,6 +87,17 @@ test("模型可用性状态有独立文案和色调", () => {
   assert.equal(usabilityTone("verified"), "ready");
   assert.equal(usabilityTone("failed"), "error");
   assert.equal(usabilityTone("unverified"), "idle");
+});
+
+test("工具能力有独立文案和色调", () => {
+  assert.equal(toolCapabilityLabel("verified"), "支持工具");
+  assert.equal(toolCapabilityLabel("unsupported"), "仅聊天");
+  assert.equal(toolCapabilityLabel("failed"), "工具调用异常");
+  assert.equal(toolCapabilityLabel("unknown"), "工具能力未验证");
+  assert.equal(toolCapabilityTone("verified"), "ready");
+  assert.equal(toolCapabilityTone("unsupported"), "warning");
+  assert.equal(toolCapabilityTone("failed"), "error");
+  assert.equal(toolCapabilityTone("unknown"), "idle");
 });
 
 test("按类型过滤并找到唯一启用卡片", () => {

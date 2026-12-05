@@ -17,8 +17,12 @@ from .routers.conversations import router as conversations_router
 from .routers.dashboard import router as dashboard_router
 from .routers.knowledge_documents import router as knowledge_documents_router
 from .routers.model_configs import router as model_configs_router
+from .routers.problem_files import router as problem_files_router
+from .routers.problem_shares import router as problem_shares_router
 from .routers.problems import router as problems_router
+from .routers.submissions import router as submissions_router
 from .routers.temporary_files import router as temporary_files_router
+from .routers.tool_actions import router as tool_actions_router
 from .routers.users import router as users_router
 
 settings = get_settings()
@@ -127,6 +131,10 @@ app.include_router(users_router, prefix="/api/v1")
 app.include_router(knowledge_documents_router, prefix="/api/v1")
 app.include_router(model_configs_router, prefix="/api/v1")
 app.include_router(problems_router, prefix="/api/v1")
+app.include_router(problem_files_router, prefix="/api/v1")
+app.include_router(problem_shares_router, prefix="/api/v1")
+app.include_router(submissions_router, prefix="/api/v1")
+app.include_router(tool_actions_router, prefix="/api/v1")
 app.include_router(dashboard_router, prefix="/api/v1")
 
 

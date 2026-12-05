@@ -1,4 +1,6 @@
-ARG MINIO_BUILDER_IMAGE=golang@sha256:3d78beb141d98f42337f1252ecf2a5f20374109929a4c3f6817f9e4179cc0ae5
+# docker.io 在本机不稳定（registry-1.docker.io 经常超时），默认走 DaoCloud 代理，
+# 保持 digest 不变；可用 --build-arg MINIO_BUILDER_IMAGE=... 覆盖。
+ARG MINIO_BUILDER_IMAGE=docker.m.daocloud.io/library/golang@sha256:3d78beb141d98f42337f1252ecf2a5f20374109929a4c3f6817f9e4179cc0ae5
 FROM ${MINIO_BUILDER_IMAGE} AS builder
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
 RUN for attempt in 1 2 3; do \

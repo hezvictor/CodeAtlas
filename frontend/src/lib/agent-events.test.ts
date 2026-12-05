@@ -40,6 +40,19 @@ test("model.completed 写入 ok 状态", () => {
   assert.equal(steps[0].title, "整理回答");
 });
 
+test("tool.started/completed 使用工具标题并记录计数", () => {
+  const started = reduceAgentEvent([], "tool.started", { step_id: "t1", title: "创建题目", sequence: 1 });
+  assert.equal(started[0].title, "创建题目");
+  assert.equal(started[0].state, "running");
+  const done = reduceAgentEvent(started, "tool.completed", {
+    step_id: "t1", title: "创建题目", status: "verified", count: 3, sequence: 2,
+  });
+  assert.equal(done[0].state, "ok");
+  assert.equal(done[0].count, 3);
+  const failed = reduceAgentEvent(done, "tool.failed", { step_id: "t1", title: "创建题目", sequence: 3 });
+  assert.equal(failed[0].state, "failed");
+});
+
 test("终态事件把仍在运行的步骤标记为失败", () => {
   const running = reduceAgentEvent([], "retrieval.started", { step_id: "r1", sequence: 1 });
   for (const name of ["run.completed", "run.failed", "run.interrupted", "run.waiting"]) {
@@ -69,6 +82,7 @@ test("错误码文案覆盖容量、临时资料与预算，未知码回落到�
   assert.match(runErrorMessage("RUN_BUDGET_EXCEEDED"), /预算/);
   assert.match(runErrorMessage("CHAT_MODEL_NOT_CONFIGURED"), /模型配置/);
   assert.match(runErrorMessage("MODEL_REQUEST_FAILED"), /模型请求失败/);
+  assert.match(runErrorMessage("MODEL_TOOL_PROTOCOL_ERROR"), /工具调用/);
   assert.match(runErrorMessage("SOMETHING_ELSE"), /生成失败/);
   assert.match(runErrorMessage(), /生成失败/);
 });

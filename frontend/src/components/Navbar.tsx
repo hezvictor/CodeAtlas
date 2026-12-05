@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { API, apiFetch, clearSession, getRefresh, getToken, User } from "../lib/auth";
 import useKnowledgeSummary from "../hooks/useKnowledgeSummary";
-const links = [["首页", "/"], ["聊天", "/chat"], ["题库", "/problems"], ["知识库", "/knowledge"], ["模型配置", "/settings/models"]];
+const links = [["首页", "/"], ["聊天", "/chat"], ["题库", "/problems"], ["评测记录", "/submissions"], ["知识库", "/knowledge"], ["模型配置", "/settings/models"]];
 export default function Navbar() {
   const summary = useKnowledgeSummary();
   const [user, setUser] = useState<User | null>(null); const [open, setOpen] = useState(false);

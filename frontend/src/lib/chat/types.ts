@@ -58,6 +58,26 @@ export type Conversation = {
   mode?: string;
 };
 
+export type ToolSummaryItem = {
+  tool: string;
+  title?: string;
+  status: string;
+  problem_id?: string;
+  display_id?: number | null;
+  action_id?: string;
+  submission_id?: string;
+  testdata_status?: string;
+  changed?: string[];
+  diff?: Record<string, { old: string; new: string }>;
+  files?: string[];
+  cases?: number;
+  issues?: string[];
+  error?: string;
+  message?: string;
+};
+
+export type ToolSummary = { items: ToolSummaryItem[] };
+
 export type ChatMessage = {
   id?: string;
   created_at?: string;
@@ -68,6 +88,7 @@ export type ChatMessage = {
   problem_id?: string | null;
   mode?: ChatMode;
   solution_language?: SolutionLanguage | null;
+  tool_summary?: ToolSummary | null;
 };
 
 export type ProblemSummary = {

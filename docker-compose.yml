@@ -13,6 +13,7 @@ services:
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: ${S3_BUCKET:-codeatlas-documents}
       AVATAR_BUCKET: ${AVATAR_BUCKET:-codeatlas-avatars}
+      JUDGE_BUCKET: ${JUDGE_BUCKET:-codeatlas-judge}
       BROWSER_S3_ENDPOINT: ${BROWSER_S3_ENDPOINT:-http://localhost:9000}
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-codeatlas}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-codeatlas-dev-password}
@@ -89,6 +90,52 @@ services:
       redis: {condition: service_healthy}
       redis-ephemeral: {condition: service_healthy}
       minio: {condition: service_healthy}
+  judge-sandbox:
+    build: ./judge/sandbox
+    image: codeatlas-judge-sandbox:latest
+    container_name: codeatlas-judge-sandbox
+    privileged: true
+    restart: unless-stopped
+    expose: ["5050"]
+    environment:
+      JUDGE_PARALLELISM: ${JUDGE_PARALLELISM:-2}
+      JUDGE_SANDBOX_TOKEN: ${JUDGE_SANDBOX_TOKEN:-}
+    volumes:
+      - judge_cache:/judge-data:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5050/version"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  judge-worker:
+    image: agentcode-backend:latest
+    container_name: codeatlas-judge-worker
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-codeatlas}:${POSTGRES_PASSWORD:-codeatlas-dev-password}@postgres:5432/${POSTGRES_DB:-codeatlas}
+      REDIS_URL: redis://redis:${REDIS_PORT:-6379}/0
+      EPHEMERAL_REDIS_URL: redis://redis-ephemeral:6379/0
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-codeatlas-documents}
+      JUDGE_BUCKET: ${JUDGE_BUCKET:-codeatlas-judge}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-codeatlas}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-codeatlas-dev-password}
+      JUDGE_SANDBOX_URL: http://judge-sandbox:5050
+      JUDGE_SANDBOX_TOKEN: ${JUDGE_SANDBOX_TOKEN:-}
+      JUDGE_CACHE_DIR: /var/lib/codeatlas-judge
+      JUDGE_PARALLELISM: ${JUDGE_PARALLELISM:-2}
+    command: ["python", "-m", "app.judge_runner"]
+    volumes:
+      - judge_cache:/var/lib/codeatlas-judge
+    depends_on:
+      backend: {condition: service_healthy}
+      judge-sandbox: {condition: service_healthy}
+      minio: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      redis-ephemeral: {condition: service_healthy}
   frontend:
     build:
       context: ./frontend
@@ -136,3 +183,4 @@ volumes:
   postgres_data:
   redis_data:
   minio_data:
+  judge_cache:

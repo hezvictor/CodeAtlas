@@ -13,6 +13,9 @@ export type ModelConfig = {
   usability_status: string;
   usability_error: string | null;
   usability_tested_at: string | null;
+  tool_capability: string;
+  tool_probe_error: string | null;
+  tool_tested_at: string | null;
   last_tested_at: string | null;
   has_api_key: boolean;
   created_at: string;
@@ -65,6 +68,26 @@ export function usabilityTone(status: string): "ready" | "error" | "idle" {
   if (status === "verified") return "ready";
   if (status === "failed") return "error";
   return "idle";
+}
+
+export function toolCapabilityLabel(value: string): string {
+  return ({
+    verified: "支持工具",
+    unsupported: "仅聊天",
+    failed: "工具调用异常",
+    unknown: "工具能力未验证",
+  } as Record<string, string>)[value] || "工具能力未验证";
+}
+
+export function toolCapabilityTone(value: string): "ready" | "warning" | "error" | "idle" {
+  if (value === "verified") return "ready";
+  if (value === "unsupported") return "warning";
+  if (value === "failed") return "error";
+  return "idle";
+}
+
+export function canUseTools(value: string): boolean {
+  return value === "verified";
 }
 
 export function canEnable(status: string, usabilityStatus: string): boolean {

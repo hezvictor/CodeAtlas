@@ -21,7 +21,7 @@ from ..schemas import (
     RemoteModelsResponse,
 )
 from ..security.provider_credentials import decrypt_secret, encrypt_secret
-from ..services.model_probe import probe_model
+from ..services.model_probe import probe_model_capabilities
 
 router = APIRouter(prefix="/model-configs", tags=["models"])
 
@@ -51,6 +51,9 @@ def config_response(config: ModelConfig) -> ModelConfigResponse:
         usability_status=config.usability_status,
         usability_error=config.usability_error,
         usability_tested_at=config.usability_tested_at,
+        tool_capability=config.tool_capability,
+        tool_probe_error=config.tool_probe_error,
+        tool_tested_at=config.tool_tested_at,
         last_tested_at=config.last_tested_at,
         has_api_key=bool(config.api_key_ciphertext),
         created_at=config.created_at,
@@ -165,6 +168,9 @@ async def update_config(
         config.usability_status = "unverified"
         config.usability_error = None
         config.usability_tested_at = None
+        config.tool_capability = "unknown"
+        config.tool_probe_error = None
+        config.tool_tested_at = None
         # Enabling is only meaningful for a tested card; force a retest.
         config.enabled = False
     await session.commit()
@@ -216,13 +222,18 @@ async def verify_model(
     config = await owned_config(config_id, user_id, session)
     key = decrypt_secret(config.api_key_ciphertext, config.api_key_nonce)
     credentials = (config.base_url, config.api_key_ciphertext, config.api_key_nonce, config.model_name)
-    status, error = await probe_model(config.kind, config.base_url, key, config.model_name)
+    status, error, tool_capability, tool_error = await probe_model_capabilities(
+        config.kind, config.base_url, key, config.model_name
+    )
     await session.refresh(config, with_for_update=True)
     if (config.base_url, config.api_key_ciphertext, config.api_key_nonce, config.model_name) != credentials:
         raise HTTPException(409, "配置在测试期间已变更，请重新测试")
     config.usability_status = status
     config.usability_error = error
     config.usability_tested_at = datetime.now(UTC)
+    config.tool_capability = tool_capability
+    config.tool_probe_error = tool_error
+    config.tool_tested_at = datetime.now(UTC) if config.kind == "chat" else None
     if status == "failed":
         config.enabled = False
     await session.commit()

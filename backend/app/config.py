@@ -28,8 +28,17 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     ephemeral_redis_url: str = "redis://localhost:6380/0"
     agent_max_model_calls: int = 4
+    agent_max_model_calls_with_tools: int = 12
+    agent_max_tool_calls: int = 12
+    agent_max_tool_rounds: int = 8
+    agent_tool_timeout_seconds: int = 20
+    agent_verify_timeout_seconds: int = 120
+    agent_max_output_tokens: int = 8192
+    agent_tool_result_max_chars: int = 8000
+    agent_tools_enabled: bool = True
     retrieval_timeout_seconds: int = 15
     agent_active_timeout_seconds: int = 180
+    agent_tool_active_timeout_seconds: int = 300
     agent_checkpoint_retention_seconds: int = 86400
     agent_context_wait_seconds: int = 604800
     jwt_secret_key: str = "replace-me"
@@ -73,6 +82,23 @@ class Settings(BaseSettings):
     allowed_document_extensions: set[str] = set(DOCUMENT_MIME_TYPES)
     frontend_url: str = "http://localhost:3000"
 
+    # Online judge. The worker runs as a separate container and talks to go-judge
+    # over the internal compose network; the API never executes user code.
+    judge_bucket: str = "codeatlas-judge"
+    judge_sandbox_url: str = "http://localhost:5050"
+    judge_sandbox_token: str = ""
+    judge_cache_dir: str = "/tmp/codeatlas-judge"
+    judge_parallelism: int = 2
+    judge_testcases_max: int = 100
+    judge_total_time_limit_seconds: int = 60
+    judge_code_max_bytes: int = 64 * 1024
+    judge_output_max_bytes: int = 32 * 1024 * 1024
+    judge_file_max_bytes: int = 20 * 1024 * 1024
+    judge_problem_data_max_bytes: int = 200 * 1024 * 1024
+    judge_zip_max_bytes: int = 100 * 1024 * 1024
+    problem_share_max_bytes: int = 20 * 1024 * 1024
+    problem_share_default_expire_days: int = 30
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
 
     @field_validator("allowed_document_extensions")
@@ -97,7 +123,7 @@ class Settings(BaseSettings):
             raise ValueError("AUTH_RATE_LIMIT_PER_MINUTE must not be negative")
         return value
 
-    @field_validator("agent_max_model_calls", "retrieval_timeout_seconds", "agent_active_timeout_seconds", "agent_checkpoint_retention_seconds", "agent_context_wait_seconds", "embedding_dimensions", "embedding_batch_size", "embedding_max_input_chars", "max_upload_size_bytes", "max_extracted_text_chars", "document_job_max_attempts", "document_job_timeout_seconds", "embedding_max_retries", "chat_history_max_messages", "chat_history_max_chars", "rag_context_max_chars", "material_candidates", "material_keep", "material_per_document", "code_candidates", "code_keep", "code_style_max_chars", "style_sample_chunks", "style_cache_seconds", "avatar_max_size_bytes", "refresh_token_retention_days")
+    @field_validator("agent_max_model_calls", "agent_max_model_calls_with_tools", "agent_max_tool_calls", "agent_max_tool_rounds", "agent_tool_timeout_seconds", "agent_verify_timeout_seconds", "agent_max_output_tokens", "agent_tool_result_max_chars", "retrieval_timeout_seconds", "agent_active_timeout_seconds", "agent_tool_active_timeout_seconds", "agent_checkpoint_retention_seconds", "agent_context_wait_seconds", "embedding_dimensions", "embedding_batch_size", "embedding_max_input_chars", "max_upload_size_bytes", "max_extracted_text_chars", "document_job_max_attempts", "document_job_timeout_seconds", "embedding_max_retries", "chat_history_max_messages", "chat_history_max_chars", "rag_context_max_chars", "material_candidates", "material_keep", "material_per_document", "code_candidates", "code_keep", "code_style_max_chars", "style_sample_chunks", "style_cache_seconds", "avatar_max_size_bytes", "refresh_token_retention_days", "judge_parallelism", "judge_testcases_max", "judge_total_time_limit_seconds", "judge_code_max_bytes", "judge_output_max_bytes", "judge_file_max_bytes", "judge_problem_data_max_bytes", "judge_zip_max_bytes", "problem_share_max_bytes", "problem_share_default_expire_days")
     @classmethod
     def validate_positive_limits(cls, value: int, info) -> int:
         if value is None:

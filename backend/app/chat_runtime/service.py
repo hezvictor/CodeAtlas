@@ -1,5 +1,6 @@
 ﻿import asyncio
 import json
+import logging
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,9 @@ from sqlalchemy.exc import IntegrityError
 from ..acm_workflow import sanitize_analysis_output
 from ..agent.budget import check_context_capacity
 from ..agent.graph import AgentRuntime, build_graph
+from ..agent.prompt import TOOL_SYSTEM_PROMPT
+from ..agent.sanitize import strip_tool_markup
+from ..agent.tools import TOOL_SCHEMAS, execute_tool
 from ..citations import persist_citations
 from ..config import get_settings
 from ..db import session_factory
@@ -44,11 +48,14 @@ from ..services.problem_context import (
 from ..temporary.privacy import validate_answer_async
 from .infrastructure import FencedPostgresSaver, fenced_cache_save
 
+logger = logging.getLogger(__name__)
+
 ACTIVE = ("queued", "running", "waiting_context")
 TERMINAL = ("completed", "cancelled", "failed")
 SAFE_ERRORS = {"CONTEXT_CAPACITY_UNKNOWN", "CONTEXT_CAPACITY_EXCEEDED", "TEMPORARY_METADATA_PERSISTENCE",
                "TEMPORARY_CONTENT_PERSISTENCE", "TEMPORARY_QUOTE_LIMIT", "MODEL_REQUEST_FAILED",
-               "RUN_BUDGET_EXCEEDED", "TEMPORARY_CONTEXT_LOST", "CHAT_MODEL_NOT_CONFIGURED"}
+               "RUN_BUDGET_EXCEEDED", "TEMPORARY_CONTEXT_LOST", "CHAT_MODEL_NOT_CONFIGURED",
+               "MODEL_TOOL_PROTOCOL_ERROR"}
 
 
 async def active_run(session, cid, uid):
@@ -220,7 +227,11 @@ async def process_chat_run(ctx, run_id):
                                    .values(status="running", owner=owner, locked_at=datetime.now(UTC)).returning(ChatRun))
         await session.commit()
         if not run: return
-        remaining = settings.agent_active_timeout_seconds - run.active_ms / 1000
+        message = await session.get(Message, run.message_id)
+        tool_active_timeout = getattr(
+            settings, "agent_tool_active_timeout_seconds", settings.agent_active_timeout_seconds
+        )
+        remaining = max(settings.agent_active_timeout_seconds, tool_active_timeout) - run.active_ms / 1000
     stop_event = asyncio.Event()
     heartbeat_task = asyncio.create_task(heartbeat(resources, run_id, owner, stop_event))
     saver = FencedPostgresSaver(resources.pool, run_id, owner)
@@ -247,23 +258,63 @@ async def process_chat_run(ctx, run_id):
                 provider = OpenAICompatibleChatProvider(
                     config.base_url, decrypt_secret(config.api_key_ciphertext, config.api_key_nonce))
                 model_name, capacity = config.model_name, config.context_window_tokens
+                tools_enabled = bool(
+                    getattr(settings, "agent_tools_enabled", True)
+                    and (message.mode if message else "normal") == "normal"
+                    and config.tool_capability == "verified"
+                )
+                max_models = (getattr(settings, "agent_max_model_calls_with_tools", settings.agent_max_model_calls)
+                              if tools_enabled else settings.agent_max_model_calls)
+                problem_ref = str(message.problem_id) if message and message.problem_id else None
             if context is None:
                 await saver.adelete_thread(str(run_id))
                 context = await prepare_context(resources, run, emit, files, capacity)
+                await fenced_cache_save(resources.cache, run_id, owner, context)
+            if tools_enabled:
+                _ensure_tool_prompt(context)
+                _ensure_problem_note(context, problem_ref)
                 await fenced_cache_save(resources.cache, run_id, owner, context)
             async def load():
                 value = await resources.cache.load(run_id)
                 if value is None: raise RuntimeError("TEMPORARY_CONTEXT_LOST")
                 return value
             async def save(value): await fenced_cache_save(resources.cache, run_id, owner, value)
-            runtime = AgentRuntime(provider, model_name, load, save, emit, capacity=capacity,
-                stop_event=stop_event, max_models=settings.agent_max_model_calls,
-                reserve_model=lambda: reserve(ChatRun.model_calls, settings.agent_max_model_calls),
-                counts=lambda: current_counts(run_id, owner))
+
+            async def run_tool(call, tool_context):
+                return await execute_tool(runtime, call, tool_context)
+
+            runtime = AgentRuntime(
+                provider, model_name, load, save, emit, capacity=capacity,
+                stop_event=stop_event, max_models=max_models,
+                reserve_model=lambda: reserve(ChatRun.model_calls, max_models),
+                counts=lambda: current_counts(run_id, owner),
+                allow_tools=tools_enabled,
+                tools=TOOL_SCHEMAS if tools_enabled else [],
+                execute_tool=run_tool if tools_enabled else None,
+                max_tools=getattr(settings, "agent_max_tool_calls", 12),
+                max_rounds=getattr(settings, "agent_max_tool_rounds", 8),
+                reserve_tool=lambda: reserve(ChatRun.tool_calls, getattr(settings, "agent_max_tool_calls", 12)),
+                reserve_round=lambda: reserve(ChatRun.tool_rounds, getattr(settings, "agent_max_tool_rounds", 8)),
+                user_id=run.user_id,
+                run_id=run.id,
+                message_id=run.message_id,
+                files=files,
+                problem_id=problem_ref,
+                max_output_tokens=getattr(settings, "agent_max_output_tokens", 4096),
+                tool_timeout=getattr(settings, "agent_tool_timeout_seconds", 20),
+                verify_timeout=getattr(settings, "agent_verify_timeout_seconds", 120),
+                max_tool_result_chars=getattr(settings, "agent_tool_result_max_chars", 8000),
+            )
             graph = build_graph(saver)
-            graph_config = {"configurable": {"thread_id": str(run_id)}, "recursion_limit": 12}
+            graph_config = {"configurable": {"thread_id": str(run_id)},
+                            "recursion_limit": 20 if tools_enabled else 12}
             saved = await graph.aget_state(graph_config)
-            state = None if saved.next else {"model_calls": run.model_calls, "done": False}
+            state = None if saved.next else {
+                "model_calls": run.model_calls,
+                "done": False,
+            }
+            if state is not None and tools_enabled:
+                state.update({"tool_calls": run.tool_calls, "tool_rounds": run.tool_rounds})
             # On crash after END but before durable completion, reuse the cached validated output.
             if not (saved.values.get("done") and context.get("answer")):
                 # Graph-level tracing must also be disabled: callbacks receive runtime context.
@@ -279,6 +330,7 @@ async def process_chat_run(ctx, run_id):
         else:
             raise
     except Exception as error:
+        logger.exception("chat run failed: run_id=%s error=%s", run_id, type(error).__name__)
         code = str(error) if str(error) in SAFE_ERRORS else "RUN_BUDGET_EXCEEDED" if isinstance(error, TimeoutError) else "CHAT_RUNTIME_ERROR"
         if code == "TEMPORARY_CONTEXT_LOST":
             changed = await transition(run_id, owner, "waiting_context", code)
@@ -296,7 +348,10 @@ async def current_counts(run_id, owner):
     async with session_factory() as session:
         run = await session.scalar(select(ChatRun).where(ChatRun.id == run_id, ChatRun.owner == owner, ChatRun.status == "running"))
         if run is None: raise asyncio.CancelledError
-        return {"model_calls": run.model_calls}
+        counts = {"model_calls": run.model_calls}
+        if run.tool_calls or run.tool_rounds:
+            counts.update({"tool_calls": run.tool_calls, "tool_rounds": run.tool_rounds})
+        return counts
 
 
 async def heartbeat(resources, run_id, owner, stop_event):
@@ -383,9 +438,60 @@ async def code_style_card(resources, session, user_id) -> StyleCard:
     return card
 
 
+def _ensure_tool_prompt(context):
+    messages = context.get("messages")
+    if not isinstance(messages, list):
+        return
+    if any(item.get("role") == "system" and item.get("content") == TOOL_SYSTEM_PROMPT for item in messages):
+        return
+    messages.insert(0, {"role": "system", "content": TOOL_SYSTEM_PROMPT})
+
+
+def _tool_fallback_answer(context) -> str:
+    items = context.get("tool_results") or []
+    lines: list[str] = []
+    for item in items[-6:]:
+        if not isinstance(item, dict):
+            continue
+        tool = item.get("tool")
+        title = item.get("title") or "题目"
+        status = item.get("status") or "ok"
+        if tool == "create_problem" and item.get("problem_id"):
+            target = f"#{item.get('display_id')}《{title}》" if item.get("display_id") else f"《{title}》"
+            lines.append(f"已创建题目 {target}。")
+        elif tool == "update_problem" and item.get("problem_id"):
+            lines.append(f"已修改题目《{title}》，变更字段：{'、'.join(item.get('changed') or []) or '无'}。")
+        elif tool == "add_test_cases":
+            lines.append(f"已写入 {len(item.get('files') or [])} 个测试数据文件。")
+        elif tool == "validate_problem":
+            lines.append("题目完整性校验" + ("通过。" if status == "ok" else "未通过：" + "；".join(item.get("issues") or [])))
+        elif tool == "verify_problem":
+            lines.append("测试数据参考解校验" + ("通过。" if status == "verified" else "未通过：" + str(item.get("error") or status)))
+        elif tool == "delete_problem":
+            lines.append("已生成删除确认，请在卡片上确认后才会真正删除。")
+    if lines:
+        return "本轮操作结果：\n" + "\n".join(lines) + "\n\n（模型没有返回可读总结，以上为工具执行结果。）"
+    return "本轮没有生成可读回答，请重试。"
+
+
+def _ensure_problem_note(context, problem_ref: str | None):
+    if not problem_ref:
+        return
+    messages = context.get("messages")
+    if not isinstance(messages, list):
+        return
+    marker = f"当前关联题目 ID={problem_ref}"
+    if any(item.get("role") == "system" and marker in str(item.get("content")) for item in messages):
+        return
+    messages.append({
+        "role": "system",
+        "content": f"{marker}。修改或删除这道题时使用这个 ID。",
+    })
+
+
 async def prepare_context(resources, run, emit, files, capacity):
     settings = get_settings()
-    context = {"files": files, "messages": [], "chunks": {}, "style_chunks": {}}
+    context = {"files": files, "messages": [], "chunks": {}, "style_chunks": {}, "tool_results": []}
     async with session_factory() as session:
         user = await session.get(Message, run.user_message_id)
         problem = await resolve_problem_context(session, user.problem_id, run.user_id)
@@ -490,7 +596,9 @@ async def finish_run(resources, run, owner, context):
                                        ChatRun.status == "running").with_for_update())
         if not current: return
         message = await session.get(Message, run.message_id)
-        answer = context.get("answer", "")
+        answer = strip_tool_markup(context.get("answer", ""))
+        if not answer.strip():
+            answer = _tool_fallback_answer(context)
         if message.mode == "acm_analysis": answer = sanitize_analysis_output(answer)
         previous_rows = (await session.execute(
             select(Message.content, Message.retrieved_chunk_ids).where(
@@ -509,13 +617,20 @@ async def finish_run(resources, run, owner, context):
         await validate_answer_async(answer, context.get("files", []), previous)
         message.content, message.status = answer, "completed"
         message.retrieved_chunk_ids = [str(c.chunk_id) for c in all_chunks]
+        tool_results = context.get("tool_results") or []
+        if tool_results:
+            message.tool_summary = {"items": tool_results[-12:]}
         message.duration_ms = current.active_ms
         cited_ids = {str(c.chunk_id_snapshot or c.chunk_id) for c in citations if (c.chunk_id_snapshot or c.chunk_id)}
         session.add_all(build_message_sources(message.id, material, style_chunks, cited_ids))
         current.status, current.finished_at = "completed", datetime.now(UTC)
         await session.execute(update(Conversation).where(Conversation.id == run.conversation_id).values(updated_at=datetime.now(UTC)))
         await session.commit()
-    await publish(resources, run.id, "message.final", {"message_id": str(run.message_id), "content": answer})
+    await publish(resources, run.id, "message.final", {
+        "message_id": str(run.message_id),
+        "content": answer,
+        "tool_summary": message.tool_summary,
+    })
     await publish(resources, run.id, "citations.validated", {"items": [{"chunk_id": str(c.chunk_id), "quote": c.quote,
                                 "score": c.score, "locator": c.locator} for c in citations]})
     await publish(resources, run.id, "run.completed", {})
