@@ -37,6 +37,7 @@ jobs:
       run:
         working-directory: backend
     env:
+      DATABASE_URL: postgresql+asyncpg://agent_test:isolated-test-only@127.0.0.1:55439/codeatlas_agent_test
       TEST_DATABASE_URL: postgresql+asyncpg://agent_test:isolated-test-only@127.0.0.1:55439/codeatlas_agent_test
       TEST_REDIS_URL: redis://127.0.0.1:56379/0
       TEST_EPHEMERAL_REDIS_URL: redis://127.0.0.1:56380/0
