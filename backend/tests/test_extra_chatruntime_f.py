@@ -628,7 +628,10 @@ class _FakeQueue:
 
 async def test_runtime_resources_open_rejects_proactor_loop(monkeypatch):
     """Windows 上 Proactor 事件循环无法支持 psycopg 检查点，启动必须报错。"""
-    if not isinstance(asyncio.get_running_loop(), asyncio.ProactorEventLoop):
+    proactor_loop = getattr(asyncio, "ProactorEventLoop", None)
+    if proactor_loop is None:
+        pytest.skip("当前平台无 ProactorEventLoop，跳过 Windows 专属检查")
+    if not isinstance(asyncio.get_running_loop(), proactor_loop):
         pytest.skip("当前事件循环不是 Windows Proactor，跳过平台专属检查")
     with pytest.raises(RuntimeError, match="SelectorEventLoop"):
         await RuntimeResources().open()

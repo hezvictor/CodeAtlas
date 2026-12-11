@@ -89,6 +89,10 @@ class TestCurrentUserId:
 
 
 class TestWorkerRunner:
+    @pytest.mark.skipif(
+        not hasattr(asyncio, "WindowsSelectorEventLoopPolicy"),
+        reason="WindowsSelectorEventLoopPolicy 仅存在于 Windows",
+    )
     def test_windows_entrypoint_sets_policy_and_runs_worker(self, monkeypatch):
         import arq.worker
 
