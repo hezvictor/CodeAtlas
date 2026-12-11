@@ -24,6 +24,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: "0.8.13"
+          python-version: "3.12"
           enable-cache: true
       - run: uv sync --frozen --group dev
       - run: uv run ruff check app tests --no-cache
@@ -47,6 +48,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: "0.8.13"
+          python-version: "3.12"
           enable-cache: true
       - name: 启动隔离测试依赖
         working-directory: .
